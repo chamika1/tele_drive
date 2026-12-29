@@ -16,6 +16,7 @@ from .crypto import VaultError
 from .vault import Vault
 from .webdav import DAVServer
 from .setup import secure_prompt
+from .mount_status import QueueMonitor, TransferMeter
 
 
 def validate_drive(value):
@@ -79,6 +80,18 @@ async def stop_hidden_process(process):
         pass
 
 
+def cache_arguments(cache):
+    # Keep the existing per-vault cache identity so queued writes are not abandoned.
+    # Full mode also caches read ranges and enables bounded sequential read-ahead.
+    return ["--vfs-cache-mode", "full", "--cache-dir", str(cache),
+            "--vfs-write-back", "0s", "--vfs-cache-max-age", "1h",
+            "--vfs-cache-max-size", "8G", "--vfs-cache-poll-interval", "1m",
+            "--buffer-size", "8M", "--vfs-read-ahead", "32M",
+            "--vfs-read-chunk-size", "32M", "--vfs-read-chunk-size-limit", "128M",
+            "--transfers", "1", "--dir-cache-time", "5s", "--poll-interval", "0",
+            "--timeout", "15m"]
+
+
 async def run_mount(drive, writable, secret, *, emit, stop=None, background=False):
     rclone = find_rclone()
     drive = validate_drive(drive)
@@ -89,7 +102,7 @@ async def run_mount(drive, writable, secret, *, emit, stop=None, background=Fals
     client, backend = await open_account(config)
     process = server = thread = None
     mounted = False
-    vault = None
+    vault = monitor = None
     try:
         vault = await Vault.open(backend, secret, LocalCheckpoint(config["user_id"], config["channel_id"]))
         del secret
@@ -108,13 +121,12 @@ async def run_mount(drive, writable, secret, *, emit, stop=None, background=Fals
         if writable:
             cache = data_dir() / "mount-cache" / f"{config['user_id']}-{config['channel_id']}"
             cache.mkdir(parents=True, exist_ok=True)
-            args += ["--vfs-cache-mode", "writes", "--cache-dir", str(cache),
-                     "--vfs-write-back", "0s", "--vfs-cache-max-age", "1h",
-                     "--vfs-cache-poll-interval", "1m", "--transfers", "1",
-                     "--dir-cache-time", "5s", "--poll-interval", "0",
-                     "--timeout", "15m"]
-            emit("note", f"Local writable cache: {cache}" if not background else
-                 "Local plaintext write cache is enabled. Keep originals until verified.")
+            args += cache_arguments(cache)
+            monitor = QueueMonitor()
+            monitor.configure(args, env)
+            emit("note", f"Local plaintext read/write cache: {cache}" if not background else
+                 "Local plaintext read/write cache enabled; keep disk encrypted and originals until verified.")
+            emit("queue", None)
         else:
             args += ["--read-only", "--vfs-cache-mode", "off"]
         emit("state", f"Mounting {drive} {'READ/WRITE' if writable else 'read-only'}")
@@ -130,6 +142,8 @@ async def run_mount(drive, writable, secret, *, emit, stop=None, background=Fals
         process = subprocess.Popen(args, env=env, **options)
         deadline = asyncio.get_running_loop().time() + 45
         connected = None
+        last_queue = object()
+        next_poll = 0.0
         while process.poll() is None:
             if stop is not None and stop.is_set():
                 break
@@ -146,6 +160,13 @@ async def run_mount(drive, writable, secret, *, emit, stop=None, background=Fals
                 if online != connected:
                     connected = online
                     emit("connection", online)
+                now = asyncio.get_running_loop().time()
+                if monitor and now >= next_poll:
+                    observed = await asyncio.to_thread(monitor.read)
+                    if observed != last_queue:
+                        emit("queue", observed)
+                        last_queue = observed
+                    next_poll = now + 2
             await asyncio.sleep(0.5)
         if stop is None or not stop.is_set():
             if mounted and background:
@@ -153,6 +174,10 @@ async def run_mount(drive, writable, secret, *, emit, stop=None, background=Fals
             if process.returncode:
                 raise VaultError("rclone mount failed. Check WinFsp installation and drive letter.")
     finally:
+        if monitor and process and process.poll() is None:
+            observed = await asyncio.to_thread(monitor.read)
+            if observed is None or observed.queued or observed.uploading or observed.errors or observed.disk_full:
+                emit("note", "Queue is not confirmed empty. Pending local cache writes may remain; retain originals.")
         if process and process.poll() is None:
             if background:
                 await stop_hidden_process(process)
@@ -183,11 +208,16 @@ async def run_mount(drive, writable, secret, *, emit, stop=None, background=Fals
             raise VaultError("Cloud catalog changed or a commit is uncertain. Verify the vault before reconnecting manually.")
 
 
+_console_meter = TransferMeter()
+
+
 def console_event(kind, value):
     if kind == "commit":
         print("Encrypted cloud change committed.", flush=True)
     elif kind == "progress":
-        pass
+        print(_console_meter.update(*value)[1], flush=True)
+    elif kind == "queue":
+        print(value.describe() if value else "Queue status unavailable; verify uploads.", flush=True)
     elif kind == "mounted":
         print(f"{value} mounted. Ctrl+C to unmount after verifying uploads.", flush=True)
     elif kind == "connection":
@@ -202,7 +232,7 @@ def console_event(kind, value):
 async def mount():
     drive = validate_drive(input("Free Windows drive letter [T:]: "))
     print("Writable mode enables Explorer copy/paste, new folders, rename and recoverable delete.")
-    print("It uses a local plaintext rclone write cache; keep your Windows disk encrypted.")
+    print("It uses a local plaintext rclone read/write cache; keep your Windows disk encrypted.")
     writable = input("Enable writable mode? [y/N]: ").strip().lower() == "y"
     secret = secure_prompt("Vault passphrase: ")
     await run_mount(drive, writable, secret, emit=console_event)

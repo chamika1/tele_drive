@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.2 — Developer preview
+
+- Writable mount uses full VFS caching and bounded read-ahead for video playback and repeated reads. Read-only mode continues without disk caching.
+- Authenticated local rclone queue monitoring shows queued, active and errored uploads; cloud block progress has estimated rate and ETA.
+- Existing rclone retry/backoff and encrypted catalog commit safety are preserved; no encrypted vault migration.
+- Silent desktop demo MP4 and animated README preview.
+
 ## 0.3.1 — Developer preview
 
 - Source-file availability preflight and targeted Windows cloud-provider error handling for desktop uploads.

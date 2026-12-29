@@ -15,6 +15,7 @@ from .config import InstanceLock
 from .crypto import VaultError
 from .mount import MountLost, run_mount, validate_drive
 from .tray_native import TrayIcon
+from .mount_status import TransferMeter
 
 
 STARTUP_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -91,9 +92,10 @@ class Controller:
         self.mounted = self.quitting = False
         self.active_drive = None
         self.commits = 0
+        self.meter = TransferMeter()
         root.title("TeleDrive • Cloud drive")
-        root.geometry("470x430")
-        root.minsize(450, 420)
+        root.geometry("490x495")
+        root.minsize(470, 485)
         root.protocol("WM_DELETE_WINDOW", self.hide)
         panel = ttk.Frame(root, padding=20)
         panel.pack(fill="both", expand=True)
@@ -125,6 +127,8 @@ class Controller:
         ttk.Separator(panel).pack(fill="x", pady=5)
         self.activity = tk.StringVar(value="No cloud changes this session.")
         ttk.Label(panel, textvariable=self.activity, wraplength=415).pack(anchor="w", pady=(4, 5))
+        self.queue_status = tk.StringVar(value="Queue not connected.")
+        ttk.Label(panel, textvariable=self.queue_status, wraplength=415).pack(anchor="w", pady=(0, 5))
         self.progress = ttk.Progressbar(panel, maximum=100)
         self.progress.pack(fill="x")
         self.note = tk.StringVar(value="Unlock to mount. Passphrase is never saved.")
@@ -163,7 +167,7 @@ class Controller:
             return
         writable = self.write.get()
         if writable and not messagebox.askyesno(
-                "Writable mode", "Writable mode uses a local plaintext disk cache. "
+                "Writable mode", "Writable mode caches both reads and writes as plaintext on your disk. "
                 "Keep device encryption enabled and verify uploads before deleting originals. Continue?",
                 parent=self.root):
             return
@@ -176,6 +180,8 @@ class Controller:
         self.progress["value"] = 0
         self.status.set("Unlocking vault…")
         self.activity.set("Waiting for connection.")
+        self.queue_status.set("Waiting for queue status…" if writable else "Read-only • disk cache disabled.")
+        self.meter = TransferMeter()
         self.note.set("Keep this app running. You may minimize it to the tray.")
         self.connect.configure(state="disabled")
         self.disconnect.configure(state="normal")
@@ -247,24 +253,27 @@ class Controller:
                         self.mounted = False
                         self.open.configure(state="disabled")
                         self.status.set(value)
+                        self.queue_status.set("Queue not connected.")
                 elif kind == "mounted":
                     if not self.stop.is_set():
                         self.mounted = True
                         self.status.set(f"Connected • {value}")
+                        self.queue_status.set("Waiting for queue status…" if self.write.get() else "Read-only • disk cache disabled.")
                         self.open.configure(state="normal")
                 elif kind == "connection" and self.mounted and not self.stop.is_set():
                     self.status.set(f"Connected • {self.active_drive}" if value else "Telegram transport reconnecting…")
+                elif kind == "queue":
+                    self.queue_status.set(value.describe() if value else "Queue status unavailable • verify cloud files.")
                 elif kind == "progress":
-                    done, total = value
-                    self.progress["value"] = 100 * done / total if total else 0
-                    self.activity.set(f"Encrypted blocks uploaded: {done:,} / {total:,} bytes" +
-                                      (" • saving catalog…" if done == total else ""))
+                    percent, label = self.meter.update(*value)
+                    self.progress["value"] = percent
+                    self.activity.set(label)
                 elif kind == "commit":
                     self.commits += 1
                     self.progress["value"] = 100
-                    self.activity.set(f"Encrypted cloud change committed • {self.commits} changes")
+                    self.activity.set(f"Synced change • {self.commits} encrypted cloud commits (verify files)")
                 elif kind == "write_error":
-                    self.activity.set("Cloud change failed. Retain originals and verify.")
+                    self.activity.set("Cloud change failed • rclone may retry cached uploads. Retain originals.")
                 elif kind == "note":
                     self.note.set(value)
                 elif kind == "error":
@@ -275,6 +284,7 @@ class Controller:
                     self.worker = None
                     self.stop = None
                     self.status.set("Locked • disconnected")
+                    self.queue_status.set("Queue disconnected • verify any pending files after reconnect.")
                     self.open.configure(state="disabled")
                     self.connect.configure(state="normal")
                     self.disconnect.configure(state="disabled")

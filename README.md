@@ -8,7 +8,7 @@
 
 [Download source](https://github.com/chamika1/tele_drive/archive/refs/heads/main.zip) · [Installation](#1-install) · [Explorer drive](#3-optional-experimental-explorer-mount-readwrite-or-read-only) · [Report an issue](https://github.com/chamika1/tele_drive/issues) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Contribute](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 
-TeleDrive v0.3.1 is a developer preview of a Python desktop file manager and experimental virtual drive. Use your own Telegram account, client-side encryption, and optional rclone/WinFsp integration without hosting a VPS.
+TeleDrive v0.3.2 is a developer preview of a Python desktop file manager and experimental virtual drive. Use your own Telegram account, client-side encryption, and optional rclone/WinFsp integration without hosting a VPS.
 
 If TeleDrive is useful to you, consider starring the repository or [following the developer](https://github.com/chamika1) for future updates.
 
@@ -96,14 +96,14 @@ The core app works without rclone or WinFsp. For a mapped drive in File Explorer
 3. Close the desktop app. Double-click **mount.bat**.
 4. Enter a free drive letter (default T:). Type **y** at the writable-mode prompt if you need to upload or edit files; otherwise press Enter for read-only. Enter your existing vault passphrase.
 5. Open This PC in Explorer and look for TeleDrive (T:). In writable mode, create folders, copy/paste files in either direction, rename, move, edit, replace or delete files. Deleted/replaced items go to the desktop app’s Trash.
-6. After closing files, wait for cloud commits and verify uploads. Press Ctrl+C in the mount console to unmount. Wait for it to finish before opening the desktop app.
+6. After closing files, wait until the VFS queue is empty, check cloud commit messages and verify uploads. Press Ctrl+C in the mount console to unmount. Wait for it to finish before opening the desktop app.
 
 The WebDAV server binds to 127.0.0.1, requires a new random bearer token per mount and serializes mutations. Uploads are encrypted in blocks and published only after a successful catalog commit. Read-only mode rejects mutations and disables rclone VFS disk caching.
 
 **Writable mode safety and limitations**
 
-- Rclone stages writable files in a **plaintext local cache** under `%LOCALAPPDATA%\TeleDrive\mount-cache`, scoped to the vault. Use disk encryption (e.g. BitLocker) and sufficient free local disk space. Never delete this cache if uploads might be pending. Unfinished writes may survive a crash locally, but replay is not guaranteed.
-- Explorer can finish copying before the data reaches Telegram. Wait for `Encrypted cloud change committed.` messages, close open files, and confirm the uploaded files in the vault. Prefer copy over cut from a local disk; retain originals until verified.
+- Rclone stores writable-mode read ranges and pending writes in a **plaintext local cache** under `%LOCALAPPDATA%\TeleDrive\mount-cache`, scoped to the vault. Use disk encryption (e.g. BitLocker) and sufficient free local disk space. The 8 GiB eviction target is soft: open files and pending uploads can exceed it. Read ranges are retained for up to the configured one-hour idle age. Never delete this cache if uploads might be pending. Unfinished writes may survive a crash locally, but replay is not guaranteed.
+- Explorer can finish copying before the data reaches Telegram. Close open files, check the queue and `Encrypted cloud change committed.` messages, and confirm the uploaded files in the vault. Prefer copy over cut from a local disk; retain originals until verified.
 - Overwriting creates a new encrypted file version and moves the previous one to Trash; restoring a conflicting name may require renaming or trashing the visible version first. Failed uploads can leave unreferenced ciphertext blocks.
 - Single HTTP uploads are bounded to 64 GiB; server-side recursive copies to 1,000 items per operation. Telegram rate limits, catalog capacity and local disk space may constrain this further.
 - Not a full NTFS filesystem, distributed sync service or backup guarantee. No symlinks, hardlinks, file locking, Windows ACLs or arbitrary timestamp changes. Use one writer at a time; close the mount before opening the desktop app.
@@ -122,7 +122,11 @@ The real rclone client has been tested against the local WebDAV adapter and synt
 
 Automatic reconnect is limited to three retries for a lost mount or transient connection exceptions while unlocked. Telethon also reconnects its transport. Integrity, account, or uncertain-commit errors stop the mount and require manual verification. The passphrase is kept in process memory only while connecting/retrying, never persisted in a registry value or file. The startup entry contains only the Python GUI launcher path and is user-controlled; disable it before deleting/moving the installation.
 
-The progress bar counts encrypted blocks uploaded for the active HTTP PUT, followed by a distinct catalog-commit message. It cannot see all locally queued rclone files or prove their remote durability. Do not treat a full progress bar or connection indicator as a backup guarantee. After a disconnect or crash, incomplete writes may remain in the local cache. Retain original files and verify through the vault.
+The controller and console show rclone's pending/active/error queue counts and cloud block progress, with estimated average MiB/s and remaining block-transfer time (updated after each 32 MiB block completes). 100% blocks uploaded still requires a successful encrypted catalog commit. A queue-empty indication is not a guarantee: Explorer may still have an open file, and queue monitoring can become unavailable. Keep original files until verified.
+
+Writable mode now uses rclone full VFS caching with 32 MiB disk read-ahead, 8 MiB memory buffering per open file and a bounded chunk-read window. This can speed repeated openings and sequential video playback when ranges are cached; first playback and seeking to uncached ranges still depend on Telegram and network speed. Read-only continues to disable disk caching.
+
+Rclone retries failed cached uploads using its existing backoff; the app does not blindly retry uncertain encrypted catalog commits, and Telegram rate limits still apply. The existing per-vault cache path remains the same. Queue monitoring uses a transient password-protected rclone remote-control listener on loopback only; no filenames or credentials are exposed in controller status. If monitoring is unavailable, the controller reports unknown status instead of assuming success. Close open files, verify cloud commits, and keep pending local cache data after failures.
 
 The tray controller uses Windows system APIs and Tk, with no new package dependencies. Tests simulate reconnect policies and actual rclone WebDAV writes on Linux. **Windows notification-area icon, startup, hidden console shutdown, WinFsp and live-account reconnect are not yet verified on Windows.** If the tray icon is not available, the window minimizes to the taskbar instead. For troubleshooting, use the existing `mount.bat` console launcher.
 
@@ -178,6 +182,10 @@ The catalog is authoritative on Telegram, not a local SQLite database. All chang
 ```
 
 Unit tests use an in-memory transport and local HTTP requests. When rclone is installed, an integration test also exercises its real WebDAV list, full/partial read, mkdir, upload, copy, move and delete commands. They cover encryption/recovery, multiple blocks, tampering, wrong passphrase, no overwrite, folder lifecycle, catalog conflicts and uncertain commits, HTTP auth/ranges, read-only access, writable operations, failed writes and recovery. They do not require access to Telegram.
+
+## Upgrading to v0.3.2
+
+Unmount and close TeleDrive before pulling the update. Use the existing credentials and vault passphrase; no migration is needed. Writable mode now caches both reads and writes as plaintext locally. Use disk encryption; read-only mode is unchanged.
 
 ## Upgrading from v0.3.0 to v0.3.1
 
