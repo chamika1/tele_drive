@@ -1,10 +1,10 @@
 # TeleDrive
 
-**Your personal Telegram cloud drive for Windows — v0.1.1 (security-hardened developer preview).**
+**Your personal Telegram cloud drive for Windows — v0.2.0 (experimental writable drive).**
 
 TeleDrive is a standalone Python desktop client. It stores encrypted files and an encrypted, recoverable catalog in a dedicated private Telegram channel that you own. No VPS, external database or Telegram bot is required.
 
-**Not an official Telegram product.** This is a first release, not a guaranteed backup service or a promise of unlimited capacity. Use small non-sensitive test files first, keep independent backups, and follow Telegram's API terms and rate limits.
+**Not an official Telegram product.** This is a developer preview, not a guaranteed backup service or a promise of unlimited capacity. Use small non-sensitive test files first, keep independent backups, and follow Telegram's API terms and rate limits.
 
 ## Features
 
@@ -15,7 +15,7 @@ TeleDrive is a standalone Python desktop client. It stores encrypted files and a
 - Large files are split into 32 MiB authenticated blocks. A downloaded file is checked against its SHA-256 digest before it is published to the destination.
 - The cloud catalog is append-only and encrypted; recover from another PC with your Telegram account and vault passphrase.
 - API credentials and Telegram session protected locally using the current Windows user's DPAPI. The vault passphrase is not stored.
-- An experimental **read-only** Windows Explorer drive through local WebDAV + rclone + WinFsp, with authenticated byte-range reads. Writing is done in the desktop app.
+- An experimental Windows Explorer drive through local WebDAV + rclone + WinFsp: opt-in read/write mode supports copy/paste, new folders, rename, move, overwrite and reversible deletion. Read-only remains the default.
 
 ## 1. Install
 
@@ -60,18 +60,29 @@ py -3.12 -m venv .venv
 
 Transfers are sequential. If a batch fails, previously successful files remain saved. A failed upload may leave unreferenced encrypted blocks; v0.1 intentionally does not purge them automatically.
 
-## 3. Optional experimental Explorer mount (read-only)
+## 3. Optional experimental Explorer mount (read/write or read-only)
 
 The core app works without rclone or WinFsp. For a mapped drive in File Explorer:
 
 1. Install [WinFsp](https://winfsp.dev/rel/).
 2. Download [rclone](https://rclone.org/downloads/) from the official site and add its directory to your user PATH; open a new terminal and check `rclone version`.
 3. Close the desktop app. Double-click **mount.bat**.
-4. Enter a free drive letter (default T:) and your vault passphrase. Keep the console open.
-5. Open This PC in Explorer and look for TeleDrive (T:). You can browse and copy files **from** it.
-6. Press Ctrl+C in the mount console to unmount. Wait for it to finish before opening the desktop app.
+4. Enter a free drive letter (default T:). Type **y** at the writable-mode prompt if you need to upload or edit files; otherwise press Enter for read-only. Enter your existing vault passphrase.
+5. Open This PC in Explorer and look for TeleDrive (T:). In writable mode, create folders, copy/paste files in either direction, rename, move, edit, replace or delete files. Deleted/replaced items go to the desktop app’s Trash.
+6. After closing files, wait for cloud commits and verify uploads. Press Ctrl+C in the mount console to unmount. Wait for it to finish before opening the desktop app.
 
-This mounts a snapshot of the catalog at startup, without exposing a network-accessible HTTP server. The WebDAV server binds to 127.0.0.1, requires a newly generated bearer token and rejects mutations. Rclone is started with read-only mode and VFS disk caching disabled. The server keeps the latest authenticated block in RAM for range reads. Windows/other apps may still cache thumbnails or open files locally. **The mount is experimental and has not been verified with Windows, WinFsp or rclone in a real account environment yet.** It is not a writable filesystem, not a backup/sync service and not intended for running programs from the mounted drive.
+The WebDAV server binds to 127.0.0.1, requires a new random bearer token per mount and serializes mutations. Uploads are encrypted in blocks and published only after a successful catalog commit. Read-only mode rejects mutations and disables rclone VFS disk caching.
+
+**Writable mode safety and limitations**
+
+- Rclone stages writable files in a **plaintext local cache** under `%LOCALAPPDATA%\TeleDrive\mount-cache`, scoped to the vault. Use disk encryption (e.g. BitLocker) and sufficient free local disk space. Never delete this cache if uploads might be pending. Unfinished writes may survive a crash locally, but replay is not guaranteed.
+- Explorer can finish copying before the data reaches Telegram. Wait for `Encrypted cloud change committed.` messages, close open files, and confirm the uploaded files in the vault. Prefer copy over cut from a local disk; retain originals until verified.
+- Overwriting creates a new encrypted file version and moves the previous one to Trash; restoring a conflicting name may require renaming or trashing the visible version first. Failed uploads can leave unreferenced ciphertext blocks.
+- Single HTTP uploads are bounded to 64 GiB; server-side recursive copies to 1,000 items per operation. Telegram rate limits, catalog capacity and local disk space may constrain this further.
+- Not a full NTFS filesystem, distributed sync service or backup guarantee. No symlinks, hardlinks, file locking, Windows ACLs or arbitrary timestamp changes. Use one writer at a time; close the mount before opening the desktop app.
+
+The real rclone client has been tested against the local WebDAV adapter and synthetic cloud storage on Linux. The new writable mode has **not yet been tested with Windows Explorer/WinFsp and a live Telegram account**. Start with disposable test files and keep independent backups.
+
 
 ## 4. Recovery or reconnect
 
@@ -86,7 +97,7 @@ If the channel or its messages are deleted, access is lost. Do not manually dele
 ## 5. Design
 
 ```text
-Desktop GUI (Tkinter)       File Explorer (optional, read-only)
+Desktop GUI (Tkinter)       File Explorer (optional, read/write)
          |                            |
          |                   WinFsp / rclone
          |                   Loopback WebDAV
@@ -108,7 +119,7 @@ Desktop GUI (Tkinter)       File Explorer (optional, read-only)
 - `teledrive/config.py`: Windows DPAPI and local single-instance lock.
 - `teledrive/setup.py`: account login, channel creation, recovery.
 - `teledrive/app.py`: lightweight desktop UI and background worker.
-- `teledrive/webdav.py`, `mount.py`: experimental read-only Explorer adapter.
+- `teledrive/webdav.py`, `mount.py`: experimental authenticated Explorer adapter.
 - `tests/`: in-memory cloud simulation, integrity and HTTP tests.
 
 The catalog is authoritative on Telegram, not a local SQLite database. All changes append a new authenticated catalog after blocks are uploaded. The latest valid index must authenticate; the app does not silently fall back after corruption. A stale writer is detected before commit; this is **not** a distributed lock, so use one writer/PC at a time. Old index snapshots and trashed data consume storage. A local trusted-head receipt detects previously observed rollback across restarts, but fresh-PC recovery or a deleted/compromised checkpoint cannot prove freshness. The catalog is limited to 128 folder nesting levels. The first catalog format has an 8 MiB metadata ceiling.
@@ -119,7 +130,18 @@ The catalog is authoritative on Telegram, not a local SQLite database. All chang
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-Unit tests use an in-memory transport and local HTTP requests. When rclone is installed, an integration test also exercises its real WebDAV list and full/partial read commands. They cover encryption/recovery, multiple blocks, tampering, wrong passphrase, no overwrite, folder lifecycle, catalog conflicts and uncertain commits, HTTP auth/ranges and read-only access. They do not require access to Telegram.
+Unit tests use an in-memory transport and local HTTP requests. When rclone is installed, an integration test also exercises its real WebDAV list, full/partial read, mkdir, upload, copy, move and delete commands. They cover encryption/recovery, multiple blocks, tampering, wrong passphrase, no overwrite, folder lifecycle, catalog conflicts and uncertain commits, HTTP auth/ranges, read-only access, writable operations, failed writes and recovery. They do not require access to Telegram.
+
+## Upgrading from v0.1.1 to v0.2.0
+
+Close the desktop app and unmount the old drive before updating. In the cloned repository run:
+
+```powershell
+git pull origin main
+.\mount.bat
+```
+
+Choose writable mode with **y** and enter your existing vault passphrase. Your existing channel, credentials, data and cryptographic format are unchanged. No setup or dependency reinstall is needed when upgrading a working v0.1.1 installation.
 
 ## Upgrading from v0.1.0
 
@@ -128,7 +150,7 @@ Close TeleDrive and download the updated source. Run `setup.bat --dependencies-o
 ## Roadmap
 
 - Windows/live Telegram integration and real-device mount tests.
-- Native writable virtual drive, streaming block cache, safe transfer cancellation/resume.
+- Improve writable virtual drive reliability, streaming block cache, and safe transfer cancellation/resume.
 - Optional duplicate detection and automatic encrypted orphan cleanup, after reliable retention and recovery design.
 - Better UI workflow and signed Windows installer.
 

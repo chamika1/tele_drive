@@ -340,6 +340,135 @@ class Vault:
         candidate["nodes"][ident].update(parent=parent, modified=int(time.time()))
         await self._commit(candidate)
 
+    def lookup_child(self, parent, name):
+        """Find a visible child using the same case-insensitive rules as Windows."""
+        self.folder(parent)
+        validate_name(name)
+        return next((i for i, n in self.children(parent)
+                     if n["name"].casefold() == name.casefold()), None)
+
+    def _is_ancestor(self, ancestor, ident):
+        while ident != ROOT:
+            if ancestor == ident:
+                return True
+            ident = self.item(ident)["parent"]
+        return ancestor == ROOT
+
+    def _destination(self, parent, name, kind, overwrite, source=None):
+        existing = self.lookup_child(parent, name)
+        if existing is None or existing == source:
+            return existing
+        if not overwrite:
+            raise VaultError("Destination already exists.")
+        if self.item(existing)["kind"] != kind:
+            raise VaultError("Cannot replace a file with a folder or vice versa.")
+        if source is not None and self._is_ancestor(existing, source):
+            raise VaultError("Cannot replace an ancestor of the source.")
+        return existing
+
+    async def relocate(self, ident, parent, name, overwrite=False):
+        """Rename and/or move in one catalog transaction; retain replaced data in Trash."""
+        self._require_current()
+        if ident == ROOT or not self.visible(ident):
+            raise VaultError("Source is not available.")
+        node = self.item(ident)
+        existing = self._destination(parent, name, node["kind"], overwrite, source=ident)
+        if node["kind"] == "folder" and self._is_ancestor(ident, parent):
+            raise VaultError("Cannot move a folder into itself.")
+        if existing == ident and node["parent"] == parent and node["name"] == name:
+            return False
+        candidate = copy.deepcopy(self.index)
+        replaced = existing is not None and existing != ident
+        if replaced:
+            candidate["nodes"][existing]["trashed"] = True
+        candidate["nodes"][ident].update(parent=parent, name=name, modified=int(time.time()))
+        await self._commit(candidate)
+        return replaced
+
+    async def _encrypt_stream(self, ident, length, reader):
+        """Read exactly the declared bytes, encrypt each block, and authenticate a digest."""
+        if type(length) is not int or length < 0:
+            raise VaultError("Invalid upload length.")
+        blocks, digest, remaining = [], hashlib.sha256(), length
+        while remaining:
+            expected = min(CHUNK_SIZE, remaining)
+            data = await reader(expected)
+            if not isinstance(data, bytes) or len(data) != expected:
+                raise VaultError("Incomplete upload. No new catalog entry was committed.")
+            digest.update(data)
+            blob = seal(self.block_key, data, block_aad(
+                self.backend.channel_id, ident, len(blocks), self.format_version))
+            blocks.append(await self.backend.put_block(blob))
+            remaining -= expected
+        return {"size": length, "blocks": blocks, "sha256": digest.hexdigest()}
+
+    async def upload_stream(self, parent, name, length, reader, overwrite=False):
+        """Publish only after every declared byte and the encrypted catalog are committed."""
+        self._require_current()
+        existing = self._destination(parent, name, "file", overwrite)
+        await self._verify_cloud_head()
+        ident = uuid.uuid4().hex
+        candidate = copy.deepcopy(self.index)
+        if existing is not None:
+            candidate["nodes"][existing]["trashed"] = True
+        candidate["nodes"][ident] = self._new_node("file", parent, name) | {
+            "size": 0, "blocks": [], "sha256": hashlib.sha256(b"").hexdigest()}
+        check_index(candidate)
+        metadata = await self._encrypt_stream(ident, length, reader)
+        candidate["nodes"][ident].update(metadata)
+        await self._commit(candidate)
+        return ident, existing is not None
+
+    async def copy_item(self, ident, parent, name, overwrite=False, recursive=True):
+        """Copy files/folders with new UUID-bound encrypted blocks, then one atomic commit."""
+        self._require_current()
+        if ident == ROOT or not self.visible(ident):
+            raise VaultError("Source is not available.")
+        source = self.item(ident)
+        existing = self._destination(parent, name, source["kind"], overwrite, source=ident)
+        if existing == ident or self._is_ancestor(ident, parent):
+            raise VaultError("Cannot copy an item onto or into itself.")
+        # Collect a bounded plan before transferring. No folder is visible until commit.
+        plan = [(ident, parent, name, uuid.uuid4().hex)]
+        for original, _, _, fresh in plan:
+            if self.item(original)["kind"] == "folder" and recursive:
+                for child, node in self.children(original):
+                    plan.append((child, fresh, node["name"], uuid.uuid4().hex))
+                    if len(plan) > 1000:
+                        raise VaultError("Server-side copy is limited to 1000 items per operation.")
+        await self._verify_cloud_head()
+        candidate = copy.deepcopy(self.index)
+        if existing is not None:
+            candidate["nodes"][existing]["trashed"] = True
+        # Validate topology and index limits before uploading any new block.
+        for original, target_parent, target_name, fresh in plan:
+            src = self.item(original)
+            node = self._new_node(src["kind"], target_parent, target_name)
+            if src["kind"] == "file":
+                node.update(size=0, blocks=[], sha256=hashlib.sha256(b"").hexdigest())
+            candidate["nodes"][fresh] = node
+        check_index(candidate)
+        for original, _, _, fresh in plan:
+            src = self.item(original)
+            if src["kind"] != "file":
+                continue
+            number = 0
+            async def reader(expected):
+                nonlocal number
+                encrypted = await self.backend.get_block(src["blocks"][number])
+                if not isinstance(encrypted, bytes) or len(encrypted) != expected + AEAD_OVERHEAD:
+                    raise VaultError("Unexpected encrypted block length.")
+                data = unseal(self.block_key, encrypted, block_aad(
+                    self.backend.channel_id, original, number, self.format_version))
+                number += 1
+                return data
+            metadata = await self._encrypt_stream(fresh, src["size"], reader)
+            if metadata["sha256"] != src["sha256"]:
+                raise VaultError("Copy integrity check failed.")
+            candidate["nodes"][fresh].update(metadata)
+        await self._commit(candidate)
+        return plan[0][3], existing is not None
+
     async def trash(self, ident):
         self._require_current()
         if not self.visible(ident):

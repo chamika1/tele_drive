@@ -1,11 +1,12 @@
-"""Small read-only, authenticated loopback WebDAV adapter for rclone.
+"""Authenticated loopback WebDAV adapter for rclone (explicit read/write opt-in).
 
-No plaintext files are cached by this server. Range reads authenticate each
-Telegram block before serving it. The desktop app performs full-file SHA-256
-verification when saving a copy.
+No plaintext files are cached by this server. PUT streams bounded chunks,
+publishes only a complete authenticated catalog and preserves replacements in
+Trash. The optional rclone VFS write cache lives on the user's PC.
 """
 from __future__ import annotations
 import asyncio
+import copy
 from email.utils import formatdate
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -20,6 +21,9 @@ from .vault import ROOT, validate_name
 DAV = "{DAV:}"
 MAX_CLIENTS = 8
 MAX_REQUEST_BODY = 64 * 1024
+MAX_UPLOAD_BYTES = 64 * 1024**3
+READ_METHODS = "OPTIONS, PROPFIND, GET, HEAD"
+WRITE_METHODS = READ_METHODS + ", PUT, MKCOL, MOVE, COPY, DELETE"
 MAX_PATH_LENGTH = 8192
 ET.register_namespace("d", "DAV:")
 
@@ -44,7 +48,13 @@ def byte_range(value, size):
 class DAVServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, vault, loop, token):
+    def __init__(self, vault, loop, token, writable=False, on_commit=None):
+        self.writable = writable
+        self.on_commit = on_commit
+        self.write_lock = threading.Lock()
+        self.writes_idle = threading.Event()
+        self.writes_idle.set()
+        self.closing = threading.Event()
         self.vault = vault
         self.loop = loop
         self.token = "Bearer " + token
@@ -77,7 +87,12 @@ class DAVServer(ThreadingHTTPServer):
         finally:
             self.slots.release()
 
-    def find(self, request_path):
+    def snapshot(self):
+        # Vault commits replace the entire catalog; a shallow snapshot holds the
+        # previous immutable index while a reader lists or resolves a path.
+        return copy.copy(self.vault)
+
+    def segments(self, request_path):
         if len(request_path) > MAX_PATH_LENGTH:
             raise ValueError()
         parsed = urlsplit(request_path)
@@ -86,20 +101,64 @@ class DAVServer(ThreadingHTTPServer):
         path = parsed.path
         if not path.startswith("/") or "//" in path or re.search(r"%(?![0-9a-fA-F]{2})", path):
             raise ValueError()
-        ident = ROOT
+        names = []
         for raw_segment in path.strip("/").split("/") if path.strip("/") else []:
             name = unquote(raw_segment, errors="strict")
             try:
                 validate_name(name)
             except VaultError as exc:
                 raise ValueError() from exc
-            if ident != ROOT and self.vault.item(ident)["kind"] != "folder":
+            names.append(name)
+        return names
+
+    def resolve(self, names, vault):
+        ident = ROOT
+        for name in names:
+            if ident != ROOT and vault.item(ident)["kind"] != "folder":
                 raise KeyError()
-            matches = [i for i, n in self.vault.children(ident) if n["name"].casefold() == name.casefold()]
-            if not matches:
+            found = vault.lookup_child(ident, name)
+            if found is None:
                 raise KeyError()
-            ident = matches[0]
+            ident = found
         return ident
+
+    def find(self, request_path, vault=None):
+        return self.resolve(self.segments(request_path), vault or self.snapshot())
+
+    def target(self, request_path):
+        names = self.segments(request_path)
+        if not names:
+            raise PermissionError("Root is not writable.")
+        parent = self.resolve(names[:-1], self.vault)
+        self.vault.folder(parent)
+        return parent, names[-1], self.vault.lookup_child(parent, names[-1])
+
+    def destination_path(self, header):
+        if not header or len(header) > MAX_PATH_LENGTH:
+            raise ValueError()
+        parsed = urlsplit(header)
+        if parsed.scheme or parsed.netloc:
+            if (parsed.scheme != "http" or parsed.netloc != f"127.0.0.1:{self.server_port}"
+                    or parsed.query or parsed.fragment):
+                raise ValueError()
+            header = parsed.path
+        self.segments(header)
+        return header
+
+    def commit(self, coroutine):
+        future = asyncio.run_coroutine_threadsafe(coroutine, self.loop)
+        try:
+            result = future.result()
+        except BaseException:
+            future.cancel()
+            raise
+        if self.on_commit is not None:
+            # Notification failure must not turn a successful cloud write into failure.
+            try:
+                self.on_commit()
+            except Exception:
+                pass
+        return result
 
     async def decrypted_block(self, ident, number):
         node = self.vault.item(ident)
@@ -125,9 +184,9 @@ class DAVServer(ThreadingHTTPServer):
             self.cache_key, self.cache_data = key, data
         return self.cache_data
 
-    def document(self, ident, depth):
+    def document(self, ident, depth, vault=None):
         multi = ET.Element(DAV + "multistatus")
-        v = self.vault
+        v = vault or self.snapshot()
         def add(i):
             node = v.item(i) if i != ROOT else {
                 "kind": "folder", "name": "", "modified": 0
@@ -180,20 +239,17 @@ class DAVHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def authorize(self):
-        # Strictly reject ambiguous headers and request framing. No persistent HTTP
-        # connections are used and the server never interprets request XML.
-        for header in ("Host", "Authorization", "Range", "Depth", "Content-Length"):
+        # Reject ambiguous framing; never parse request XML. Writable PUT accepts
+        # only a known Content-Length (rclone VFS sends stat-sized files).
+        for header in ("Host", "Authorization", "Range", "Depth", "Content-Length",
+                       "Destination", "Overwrite", "If-Match", "If-None-Match", "Expect", "If"):
             if len(self.headers.get_all(header, [])) > 1:
                 self.reply(400)
                 return False
-        if self.headers.get_all("Transfer-Encoding") or self.headers.get_all("Expect"):
-            self.reply(400)
-            return False
-        length = self.headers.get("Content-Length", "0")
-        if not re.fullmatch(r"[0-9]{1,6}", length) or int(length) > MAX_REQUEST_BODY:
-            self.reply(413)
-            return False
-        if self.command != "PROPFIND" and int(length):
+        expect = self.headers.get("Expect")
+        put = self.server.writable and self.command == "PUT"
+        if self.headers.get_all("Transfer-Encoding") or (expect and (
+                not put or expect.lower() != "100-continue")):
             self.reply(400)
             return False
         if len(self.path) > MAX_PATH_LENGTH:
@@ -207,12 +263,24 @@ class DAVHandler(BaseHTTPRequestHandler):
         if not hmac.compare_digest(candidate.encode("utf-8"), self.server.token.encode("utf-8")):
             self.reply(401, {"WWW-Authenticate": 'Bearer realm="TeleDrive"'})
             return False
+        length = self.headers.get("Content-Length", "0")
+        maximum = MAX_UPLOAD_BYTES if put else MAX_REQUEST_BODY
+        if not re.fullmatch(r"[0-9]{1,14}", length) or int(length) > maximum:
+            self.reply(413)
+            return False
+        if put and self.headers.get("Content-Length") is None:
+            self.reply(411)
+            return False
+        if not put and self.command != "PROPFIND" and int(length):
+            self.reply(400)
+            return False
+        self.body_length = int(length)
         return True
 
-    def locate(self):
+    def locate(self, vault=None):
         try:
-            return self.server.find(self.path)
-        except (ValueError, KeyError, UnicodeError):
+            return self.server.find(self.path, vault)
+        except (ValueError, KeyError, UnicodeError, VaultError):
             self.reply(404)
             return None
 
@@ -221,7 +289,7 @@ class DAVHandler(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self):
         if self.authorize():
-            self.reply(200, {"DAV": "1", "Allow": "OPTIONS, PROPFIND, GET, HEAD"})
+            self.reply(200, {"DAV": "1", "Allow": WRITE_METHODS if self.server.writable else READ_METHODS})
 
     def do_PROPFIND(self):
         if not self.authorize():
@@ -230,10 +298,11 @@ class DAVHandler(BaseHTTPRequestHandler):
         if depth not in {"0", "1"}:
             self.reply(403)
             return
-        ident = self.locate()
+        snapshot = self.server.snapshot()
+        ident = self.locate(snapshot)
         if ident is not None:
             self.reply(207, {"Content-Type": "application/xml; charset=utf-8"},
-                       self.server.document(ident, int(depth)))
+                       self.server.document(ident, int(depth), snapshot))
 
     def do_HEAD(self):
         self.do_GET()
@@ -241,13 +310,14 @@ class DAVHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.authorize():
             return
-        ident = self.locate()
+        snapshot = self.server.snapshot()
+        ident = self.locate(snapshot)
         if ident is None:
             return
-        if ident == ROOT or self.server.vault.item(ident)["kind"] != "file":
+        if ident == ROOT or snapshot.item(ident)["kind"] != "file":
             self.reply(405)
             return
-        node = self.server.vault.item(ident)
+        node = snapshot.item(ident)
         size = node["size"]
         range_header = self.headers.get("Range")
         if range_header:
@@ -286,6 +356,136 @@ class DAVHandler(BaseHTTPRequestHandler):
 
     def read_only(self):
         if self.authorize():
-            self.reply(405, {"Allow": "OPTIONS, PROPFIND, GET, HEAD"})
+            self.reply(405, {"Allow": WRITE_METHODS if self.server.writable else READ_METHODS})
 
-    do_PUT = do_DELETE = do_MOVE = do_COPY = do_MKCOL = do_PROPPATCH = do_LOCK = do_UNLOCK = read_only
+    def _mutation(self, operation):
+        if not self.authorize():
+            return
+        if not self.server.writable:
+            self.reply(405, {"Allow": READ_METHODS})
+            return
+        # Single writer across all HTTP request threads; readers use snapshots.
+        with self.server.write_lock:
+            if self.server.closing.is_set() or self.server.vault.stale:
+                self.reply(503)
+                return
+            self.server.writes_idle.clear()
+            try:
+                operation()
+            except HTTPStatus as exc:
+                self.reply(exc.status)
+            except PermissionError:
+                self.reply(403)
+            except (ValueError, UnicodeError):
+                self.reply(400)
+            except KeyError:
+                self.reply(409)
+            except VaultError:
+                self.reply(503 if self.server.vault.stale else 409)
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
+            except OSError:
+                self.reply(503)
+            except Exception:
+                self.reply(503)
+            finally:
+                self.server.writes_idle.set()
+
+    def _conditions(self, existing):
+        # Only simple ETag preconditions are supported. Do not silently ignore
+        # WebDAV lock conditions or unsupported compound requests.
+        if self.headers.get("If"):
+            raise HTTPStatus(412)
+        node = self.server.vault.item(existing) if existing is not None and existing != ROOT else None
+        tag = '"' + node["sha256"] + '"' if node and node["kind"] == "file" else None
+        if_match = self.headers.get("If-Match")
+        if_none = self.headers.get("If-None-Match")
+        if if_match and not (existing is not None and (if_match == "*" or if_match == tag)):
+            raise HTTPStatus(412)
+        if if_none and (if_none == "*" and existing is not None or if_none == tag):
+            raise HTTPStatus(412)
+
+    def _source(self):
+        try:
+            return self.server.find(self.path, self.server.vault)
+        except KeyError as exc:
+            raise HTTPStatus(404) from exc
+
+    def _put(self):
+        parent, name, existing = self.server.target(self.path)
+        self._conditions(existing)
+        if existing is not None and self.server.vault.item(existing)["kind"] != "file":
+            raise HTTPStatus(409)
+        if self.headers.get("Expect"):
+            self.wfile.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+            self.wfile.flush()
+        async def reader(length):
+            # The HTTP socket is read only by the delegated thread while the
+            # request thread waits for the cloud commit. No local staging file.
+            return await asyncio.to_thread(self.rfile.read, length)
+        ident, replaced = self.server.commit(self.server.vault.upload_stream(
+            parent, name, self.body_length, reader, overwrite=True))
+        self.reply(204 if replaced else 201, {"ETag": '"' + self.server.vault.item(ident)["sha256"] + '"'})
+
+    def do_PUT(self):
+        self._mutation(self._put)
+
+    def _mkdir(self):
+        parent, name, existing = self.server.target(self.path)
+        self._conditions(existing)
+        if existing is not None:
+            raise HTTPStatus(405)
+        self.server.commit(self.server.vault.mkdir(parent, name))
+        self.reply(201)
+
+    def do_MKCOL(self):
+        self._mutation(self._mkdir)
+
+    def _delete(self):
+        ident = self._source()
+        if ident == ROOT:
+            raise HTTPStatus(403)
+        self._conditions(ident)
+        self.server.commit(self.server.vault.trash(ident))
+        self.reply(204)
+
+    def do_DELETE(self):
+        self._mutation(self._delete)
+
+    def _move_or_copy(self, copying):
+        ident = self._source()
+        if ident == ROOT:
+            raise HTTPStatus(403)
+        self._conditions(ident)
+        destination = self.server.destination_path(self.headers.get("Destination"))
+        parent, name, exists = self.server.target(destination)
+        overwrite = self.headers.get("Overwrite", "T")
+        if overwrite not in {"T", "F"}:
+            raise HTTPStatus(400)
+        if exists is not None and exists != ident and overwrite == "F":
+            raise HTTPStatus(412)
+        depth = self.headers.get("Depth", "infinity")
+        if copying:
+            if depth not in {"0", "infinity"}:
+                raise HTTPStatus(400)
+            _, replaced = self.server.commit(self.server.vault.copy_item(
+                ident, parent, name, overwrite == "T", recursive=depth == "infinity"))
+        else:
+            if depth != "infinity":
+                raise HTTPStatus(400)
+            replaced = self.server.commit(self.server.vault.relocate(
+                ident, parent, name, overwrite == "T"))
+        self.reply(204 if replaced or exists == ident else 201)
+
+    def do_MOVE(self):
+        self._mutation(lambda: self._move_or_copy(False))
+
+    def do_COPY(self):
+        self._mutation(lambda: self._move_or_copy(True))
+
+    do_PROPPATCH = do_LOCK = do_UNLOCK = read_only
+
+
+class HTTPStatus(Exception):
+    def __init__(self, status):
+        self.status = status

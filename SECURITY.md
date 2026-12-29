@@ -1,6 +1,6 @@
 # TeleDrive security policy
 
-TeleDrive is a personal, experimental Windows application, not an independently audited backup service. The latest security update is v0.1.1. Use a separate test channel and files first.
+TeleDrive is a personal, experimental Windows application, not an independently audited backup service. The current developer preview is v0.2.0. Use a separate test channel and files first.
 
 ## Security model
 
@@ -9,7 +9,7 @@ TeleDrive is a personal, experimental Windows application, not an independently 
 - The local DPAPI-protected trusted-head receipt detects replaced, edited or rolled-back catalog history on an enrolled Windows installation. It is retained during reconnect.
 - Credentials are protected by Windows user-scope DPAPI, and vault passphrases are not intentionally persisted. Python does not guarantee secure zeroization of all in-memory copies.
 - The backend verifies the selected channel's identity, ownership and private status before catalog access and each upload.
-- WebDAV is optional, loopback-only, read-only, authenticated by a random per-mount token, with bounded concurrency, request size, path and range validation. No request XML is parsed.
+- WebDAV is optional, loopback-only, read-only by default, authenticated by a random per-mount token, with bounded concurrency, request size, path and range validation. Writable mode requires explicit opt-in, serializes mutations, validates destination paths and commits authenticated catalogs after encrypted uploads complete. No request XML is parsed.
 - Runtime and build dependencies are version-pinned and SHA-256 hash-locked. Review Dependabot proposals; never merge dependency updates without regenerating locks and testing.
 
 ## What this cannot protect against
@@ -19,7 +19,7 @@ TeleDrive is a personal, experimental Windows application, not an independently 
 - Telegram deletion, account suspension, denial of service, or metadata exposure (timing, sizes, channel/membership information). A private channel is not itself end-to-end encrypted.
 - A removed or replaced local checkpoint, fresh-PC recovery without a prior checkpoint, or a malicious writer possessing the vault secret and publishing a newer authenticated catalog. Trusted receipts are not a distributed consensus protocol.
 - Simultaneous writers on separate PCs, which remain unsupported. Only use a single writer.
-- Plaintext local files, OS thumbnail caches, memory paging and incomplete temporary downloads after a system crash. Enable Windows device/disk encryption and keep the machine secured.
+- Plaintext local files, OS thumbnail caches, memory paging, incomplete temporary downloads and the opt-in writable rclone disk cache. Pending local writes are not cloud backups and are not guaranteed to replay after a crash. Enable Windows device/disk encryption and keep the machine secured.
 
 ## Recommended operational controls
 
@@ -27,7 +27,7 @@ TeleDrive is a personal, experimental Windows application, not an independently 
 2. Keep the vault channel private. Do not add administrators or members to the channel. Do not edit/delete its stored objects.
 3. Use a password-manager-generated unique vault passphrase (preferably 24+ random characters or several randomly selected words) and retain its recovery information offline.
 4. Use supported, patched Windows and Python; enable BitLocker/device encryption if available, Windows Defender, firewall and standard-user execution. Never run TeleDrive as administrator.
-5. Install WinFsp/rclone only from their official releases, verify vendor signatures or published checksums when available and keep them updated. The optional mount should not be forwarded or exposed to the network.
+5. Install WinFsp/rclone only from their official releases, verify vendor signatures or published checksums when available and keep them updated. The optional mount should not be forwarded or exposed to the network. Use read-only unless writing is necessary; in writable mode, retain originals until confirmed in the vault and never delete dirty cache files.
 6. Maintain independent backups and periodically verify a small restore on a test copy. Treat TeleDrive as additional storage, not your only copy.
 
 ## Run repeatable security checks
@@ -65,4 +65,4 @@ Reinstall into a clean application environment, audit the actual resolved packag
 
 ## Reporting a security issue
 
-Contact the repository owner privately (use GitHub private vulnerability reporting if enabled). Include affected release, impact, and a minimal non-sensitive description. Do not attach live vault data, sessions, secrets, personal information, or attack tooling to a public issue. See [SECURITY_REVIEW.md](SECURITY_REVIEW.md) for the latest review scope and limitations.
+Contact the repository owner privately (use GitHub private vulnerability reporting if enabled). Include affected release, impact, and a minimal non-sensitive description. Do not attach live vault data, sessions, secrets, personal information, or attack tooling to a public issue. See [SECURITY_REVIEW.md](SECURITY_REVIEW.md) for the historical v0.1.1 review scope and limitations; v0.2.0 adds writable-mount behavior and regression tests, not an independent security audit.
