@@ -48,12 +48,13 @@ class TelegramBackend:
                 return message.id, await self._get_document(message, INDEX_TAG, MAX_INDEX_WIRE)
         return None
 
-    async def _put(self, data, tag, name):
+    async def _put(self, data, tag, name, progress=None):
         await self.ensure_private()
         stream = io.BytesIO(data)
         stream.name = name
+        options = {"progress_callback": progress} if progress is not None else {}
         message = await self.client.send_file(self.entity, stream, caption=tag,
-                                              force_document=True)
+                                              force_document=True, **options)
         if type(getattr(message, "id", None)) is not int or message.id <= 0:
             raise VaultError("Telegram did not confirm the upload.")
         return message.id
@@ -63,6 +64,9 @@ class TelegramBackend:
 
     async def put_block(self, data):
         return await self._put(data, BLOCK_TAG, "block.tdv")
+
+    async def put_block_with_progress(self, data, progress):
+        return await self._put(data, BLOCK_TAG, "block.tdv", progress)
 
     async def get_block(self, message_id):
         message = await self.client.get_messages(self.entity, ids=message_id)

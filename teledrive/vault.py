@@ -386,7 +386,32 @@ class Vault:
         await self._commit(candidate)
         return replaced
 
-    async def _encrypt_stream(self, ident, length, reader, progress=None):
+    async def _send_block(self, blob, expected, offset, total, progress):
+        """Report transport bytes without treating a sent block as a confirmed message."""
+        send = getattr(self.backend, "put_block_with_progress", None)
+        if progress is None or not callable(send):
+            return await self.backend.put_block(blob)
+        last_time, last_bytes = time.monotonic(), 0
+
+        def sent(wire_done, wire_total):
+            nonlocal last_time, last_bytes
+            # Map ciphertext bytes to payload progress; leave completion to the
+            # actual message acknowledgment, not the transport callback.
+            if type(wire_done) is not int or wire_total != len(blob) or wire_done < 0:
+                return
+            count = min(expected - 1, wire_done * expected // len(blob))
+            now = time.monotonic()
+            if count <= last_bytes or now - last_time < 0.5:
+                return
+            last_time, last_bytes = now, count
+            try:
+                progress(min(total, offset + count), total)
+            except Exception:
+                pass
+
+        return await send(blob, sent)
+
+    async def _encrypt_stream(self, ident, length, reader, progress=None, on_block=None):
         """Read exactly the declared bytes, encrypt each block, and authenticate a digest."""
         if type(length) is not int or length < 0:
             raise VaultError("Invalid upload length.")
@@ -399,7 +424,13 @@ class Vault:
             digest.update(data)
             blob = seal(self.block_key, data, block_aad(
                 self.backend.channel_id, ident, len(blocks), self.format_version))
-            blocks.append(await self.backend.put_block(blob))
+            message_id = await self._send_block(blob, expected, length - remaining, length, progress)
+            blocks.append(message_id)
+            if on_block is not None:
+                try:
+                    on_block(ident, len(blocks) - 1, message_id, data)
+                except Exception:
+                    pass
             remaining -= expected
             if progress is not None:
                 try:
@@ -408,7 +439,7 @@ class Vault:
                     pass
         return {"size": length, "blocks": blocks, "sha256": digest.hexdigest()}
 
-    async def upload_stream(self, parent, name, length, reader, overwrite=False, progress=None):
+    async def upload_stream(self, parent, name, length, reader, overwrite=False, progress=None, on_block=None):
         """Publish only after every declared byte and the encrypted catalog are committed."""
         self._require_current()
         existing = self._destination(parent, name, "file", overwrite)
@@ -420,7 +451,7 @@ class Vault:
         candidate["nodes"][ident] = self._new_node("file", parent, name) | {
             "size": 0, "blocks": [], "sha256": hashlib.sha256(b"").hexdigest()}
         check_index(candidate)
-        metadata = await self._encrypt_stream(ident, length, reader, progress)
+        metadata = await self._encrypt_stream(ident, length, reader, progress, on_block)
         candidate["nodes"][ident].update(metadata)
         await self._commit(candidate)
         return ident, existing is not None
@@ -509,7 +540,9 @@ class Vault:
             while data := source_call(source.read, CHUNK_SIZE):
                 digest.update(data)
                 blob = seal(self.block_key, data, block_aad(self.backend.channel_id, ident, len(blocks), self.format_version))
-                blocks.append(await self.backend.put_block(blob))
+                blocks.append(await self._send_block(
+                    blob, len(data), done, before.st_size,
+                    lambda sent, total: progress(sent, total, "Uploading encrypted blocks")))
                 done += len(data)
                 progress(done, before.st_size, "Uploading encrypted blocks")
             after = source_call(os.fstat, source.fileno())

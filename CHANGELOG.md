@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.3 — Developer preview
+
+- Telethon byte-level transport progress with throttled updates, estimated transfer rate and ETA; block acknowledgment and catalog commit remain separate.
+- Three-second VFS write-back delay permits the local cached file to remain readable during a pending upload in a real rclone Linux regression test.
+- Two-block in-memory authenticated read cache, seeded with the first and last blocks of successfully committed uploads; failed commits never publish partial files or seed the readable cache.
+- No changes to encrypted formats, account settings, dependencies or the persistent per-vault cache path.
+
 ## 0.3.2 — Developer preview
 
 - Writable mount uses full VFS caching and bounded read-ahead for video playback and repeated reads. Read-only mode continues without disk caching.

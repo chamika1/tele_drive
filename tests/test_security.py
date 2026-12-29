@@ -256,6 +256,18 @@ class TransportSecurityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(client.session, telethon.sessions.StringSession)
         await client.disconnect()
 
+    async def test_transport_passes_byte_progress_callback(self):
+        events = []
+        async def send(*args, **kwargs):
+            callback = kwargs["progress_callback"]
+            callback(3, 6)
+            callback(6, 6)
+            return SimpleNamespace(id=17)
+        with patch.object(self.client, "send_file", side_effect=send):
+            self.assertEqual(17, await self.backend.put_block_with_progress(
+                b"cipher", lambda a, b: events.append((a, b))))
+        self.assertEqual([(3, 6), (6, 6)], events)
+
     async def test_channel_change_blocks_upload(self):
         await self.backend.ensure_private()
         self.client.channel.username = "public"

@@ -1,4 +1,4 @@
-"""Private rclone queue observations and coarse cloud transfer estimates."""
+"""Private rclone queue observations and cloud transfer estimates."""
 from __future__ import annotations
 
 import base64
@@ -72,7 +72,7 @@ class QueueMonitor:
 
 
 class TransferMeter:
-    """Rate of completed encrypted blocks, not Explorer or socket copy speed."""
+    """Estimated payload rate from Telegram transport bytes, not Explorer copy speed."""
 
     def __init__(self, clock=time.monotonic):
         self.clock = clock
@@ -86,9 +86,9 @@ class TransferMeter:
             return (100, "Encrypted blocks: 100% • saving cloud catalog…")
         percent = 100 * done / total if total else 0
         elapsed = now - self.started
-        status = f"Uploading encrypted blocks • {percent:.0f}% ({done:,}/{total:,} bytes)"
+        status = f"Uploading encrypted blocks • {min(percent, 99.9):.1f}% ({done:,}/{total:,} bytes)"
         if done > 0 and elapsed >= 0.1:
             speed = done / elapsed
             eta = max(1, round((total - done) / speed))
-            status += f" • ~{speed / 1024**2:.2f} MiB/s • ~{eta}s left (blocks)"
+            status += f" • ~{speed / 1024**2:.2f} MiB/s • ~{eta}s left (transfer)"
         return percent, status

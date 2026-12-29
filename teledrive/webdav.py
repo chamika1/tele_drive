@@ -7,6 +7,7 @@ Trash. The optional rclone VFS write cache lives on the user's PC.
 from __future__ import annotations
 import asyncio
 import copy
+from collections import OrderedDict
 from email.utils import formatdate
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -61,8 +62,11 @@ class DAVServer(ThreadingHTTPServer):
         self.loop = loop
         self.token = "Bearer " + token
         self.read_lock = threading.Lock()
-        self.cache_key = None
-        self.cache_data = None
+        # Two authenticated 32 MiB blocks maximum. Use a separate short-held
+        # lock; the reader's I/O lock must never block the asyncio event loop.
+        self.cache_lock = threading.Lock()
+        self.cache = OrderedDict()
+        self.cache_closed = False
         self.slots = threading.BoundedSemaphore(MAX_CLIENTS)
         super().__init__(("127.0.0.1", 0), DAVHandler)
 
@@ -165,10 +169,8 @@ class DAVServer(ThreadingHTTPServer):
         self.notify(self.on_commit)
         return result
 
-    async def decrypted_block(self, ident, number):
-        node = self.vault.item(ident)
-        encrypted = await self.vault.backend.get_block(node["blocks"][number])
-        expected = min(CHUNK_SIZE, node["size"] - number * CHUNK_SIZE)
+    async def decrypted_block(self, ident, number, message_id, expected):
+        encrypted = await self.vault.backend.get_block(message_id)
         if not isinstance(encrypted, bytes) or len(encrypted) != expected + AEAD_OVERHEAD:
             raise VaultError("Unexpected encrypted block length.")
         data = unseal(self.vault.block_key, encrypted,
@@ -177,17 +179,38 @@ class DAVServer(ThreadingHTTPServer):
             raise VaultError("Cloud block length is incorrect.")
         return data
 
-    def block(self, ident, number):
-        key = (ident, number)
-        if self.cache_key != key:
-            future = asyncio.run_coroutine_threadsafe(self.decrypted_block(ident, number), self.loop)
-            try:
-                data = future.result(timeout=120)
-            except BaseException:
-                future.cancel()
-                raise
-            self.cache_key, self.cache_data = key, data
-        return self.cache_data
+    def remember(self, key, data):
+        with self.cache_lock:
+            if self.cache_closed:
+                return
+            self.cache[key] = data
+            self.cache.move_to_end(key)
+            while len(self.cache) > 2:
+                self.cache.popitem(last=False)
+
+    def clear_cache(self):
+        with self.cache_lock:
+            self.cache_closed = True
+            self.cache.clear()
+
+    def block(self, ident, number, node):
+        message_id = node["blocks"][number]
+        key = (ident, number, message_id)
+        with self.cache_lock:
+            data = self.cache.get(key)
+            if data is not None:
+                self.cache.move_to_end(key)
+                return data
+        expected = min(CHUNK_SIZE, node["size"] - number * CHUNK_SIZE)
+        future = asyncio.run_coroutine_threadsafe(
+            self.decrypted_block(ident, number, message_id, expected), self.loop)
+        try:
+            data = future.result(timeout=120)
+        except BaseException:
+            future.cancel()
+            raise
+        self.remember(key, data)
+        return data
 
     def document(self, ident, depth, vault=None):
         multi = ET.Element(DAV + "multistatus")
@@ -351,7 +374,7 @@ class DAVHandler(BaseHTTPRequestHandler):
         try:
             for number in range(start // CHUNK_SIZE, end // CHUNK_SIZE + 1):
                 with self.server.read_lock:
-                    block = self.server.block(ident, number)
+                    block = self.server.block(ident, number, node)
                     low = max(0, start - number * CHUNK_SIZE)
                     high = min(len(block), end - number * CHUNK_SIZE + 1)
                     self.wfile.write(block[low:high])
@@ -429,9 +452,19 @@ class DAVHandler(BaseHTTPRequestHandler):
             # request thread waits for the cloud commit. No local staging file.
             return await asyncio.to_thread(self.rfile.read, length)
         self.server.notify(self.server.on_progress, 0, self.body_length)
+        # Retain only the first and most recent plaintext blocks while uploading.
+        # They cannot enter the readable cache before the encrypted index commits.
+        staged = {}
+        def stage(ident, number, message_id, data):
+            staged[0 if number == 0 else 1] = ((ident, number, message_id), data)
+
         ident, replaced = self.server.commit(self.server.vault.upload_stream(
             parent, name, self.body_length, reader, overwrite=True,
-            progress=lambda done, total: self.server.notify(self.server.on_progress, done, total)))
+            progress=lambda done, total: self.server.notify(self.server.on_progress, done, total),
+            on_block=stage))
+        for key, data in staged.values():
+            self.server.remember(key, data)
+        staged.clear()
         self.reply(204 if replaced else 201, {"ETag": '"' + self.server.vault.item(ident)["sha256"] + '"'})
 
     def do_PUT(self):

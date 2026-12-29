@@ -37,7 +37,7 @@ class QueueTests(unittest.TestCase):
     def test_cache_policy_and_private_rc(self):
         args = cache_arguments("existing-cache")
         for flag, expected in (("--vfs-cache-mode", "full"), ("--cache-dir", "existing-cache"),
-                               ("--vfs-write-back", "0s"), ("--vfs-cache-max-size", "8G"),
+                               ("--vfs-write-back", "3s"), ("--vfs-cache-max-size", "8G"),
                                ("--vfs-read-ahead", "32M"), ("--transfers", "1")):
             self.assertEqual(expected, args[args.index(flag) + 1])
         monitor = QueueMonitor()

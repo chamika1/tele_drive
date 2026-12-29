@@ -20,7 +20,7 @@ TeleDrive is a personal, experimental Windows application, not an independently 
 - Telegram deletion, account suspension, denial of service, or metadata exposure (timing, sizes, channel/membership information). A private channel is not itself end-to-end encrypted.
 - A removed or replaced local checkpoint, fresh-PC recovery without a prior checkpoint, or a malicious writer possessing the vault secret and publishing a newer authenticated catalog. Trusted receipts are not a distributed consensus protocol.
 - Simultaneous writers on separate PCs, which remain unsupported. Only use a single writer.
-- Plaintext local files, OS thumbnail caches, memory paging, incomplete temporary downloads and the opt-in writable-mode rclone plaintext read/write disk cache. Pending local writes are not cloud backups and are not guaranteed to replay after a crash. Enable Windows device/disk encryption and keep the machine secured.
+- Plaintext local files, OS thumbnail caches, memory paging (including a two-block decrypted RAM read cache and two temporarily staged blocks during an upload), incomplete temporary downloads and the opt-in writable-mode rclone plaintext read/write disk cache. Pending local writes are not cloud backups and are not guaranteed to replay after a crash. Enable Windows device/disk encryption and keep the machine secured.
 
 ## Recommended operational controls
 

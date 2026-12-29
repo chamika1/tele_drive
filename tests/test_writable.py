@@ -1,5 +1,7 @@
 """Writable WebDAV tests: synthetic cloud, local authenticated HTTP and real rclone."""
 import asyncio
+import http.client
+import socket
 import json
 import os
 import shutil
@@ -8,7 +10,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -145,6 +147,99 @@ class WritableDAVTests(unittest.IsolatedAsyncioTestCase):
         self.backend.fail_block = True
         self.assertEqual(503, (await self.request("PUT", "/fail.bin", b"fail"))[0])
         self.assertEqual([("progress", 0, 4), ("error",)], events)
+
+    async def test_recent_upload_header_and_tail_read_without_cloud_download(self):
+        payload = b"12345678abcdefghABCDEFGH"
+        self.assertEqual(201, (await self.request("PUT", "/video.bin", payload))[0])
+        with patch.object(self.backend, "get_block", new_callable=AsyncMock,
+                          wraps=self.backend.get_block) as downloads:
+            self.assertEqual(payload[:8], (await self.request("GET", "/video.bin",
+                             headers={"Range": "bytes=0-7"}))[2])
+            self.assertEqual(payload[-8:], (await self.request("GET", "/video.bin",
+                             headers={"Range": "bytes=16-23"}))[2])
+            downloads.assert_not_awaited()
+        self.assertLessEqual(len(self.server.cache), 2)
+        # The middle block is not staged; it still uses authenticated cloud retrieval.
+        self.assertEqual(payload[8:16], (await self.request("GET", "/video.bin",
+                         headers={"Range": "bytes=8-15"}))[2])
+        self.assertLessEqual(len(self.server.cache), 2)
+
+    async def test_failed_commit_does_not_seed_read_cache(self):
+        self.backend.lose_ack = True
+        self.assertEqual(503, (await self.request("PUT", "/uncertain.bin", b"not yet confirmed"))[0])
+        self.assertEqual(0, len(self.server.cache))
+        self.assertIsNone(self.vault.lookup_child(ROOT, "uncertain.bin"))
+
+    async def test_partial_transport_progress_before_block_ack(self):
+        events = []
+        async def transfer(blob, callback):
+            await asyncio.sleep(0.55)
+            callback(len(blob) // 2, len(blob))
+            self.assertIsNone(self.vault.lookup_child(ROOT, "video.bin"))
+            callback(len(blob) // 3, len(blob))  # ignored backward report
+            callback(len(blob), len(blob))
+            return await self.backend.put_block(blob)
+        self.backend.put_block_with_progress = transfer
+        await self.vault.upload_stream(ROOT, "video.bin", 8,
+            lambda n: asyncio.sleep(0, result=b"x" * n),
+            progress=lambda done, total: events.append((done, total)))
+        self.assertEqual((8, 8), events[-1])
+        self.assertTrue(any(0 < done < 8 for done, _ in events))
+        self.assertEqual(sorted(events), events)
+
+    @unittest.skipUnless(shutil.which("rclone"), "rclone is not installed")
+    async def test_full_vfs_reads_locally_while_cloud_put_is_pending(self):
+        # Real rclone VFS over a local WebDAV server, without FUSE or live Telegram.
+        # Delay the cloud acknowledgment; the local VFS must still return the bytes.
+        from teledrive.mount import cache_arguments, rclone_environment
+        entered, release = asyncio.Event(), asyncio.Event()
+        original = self.backend.put_block
+        async def delayed(blob):
+            entered.set()
+            await release.wait()
+            return await original(blob)
+        self.backend.put_block = delayed
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        args = ["rclone", "serve", "webdav", "TELEDRIVE:", "--config", os.devnull,
+                "--addr", f"127.0.0.1:{port}"] + cache_arguments(Path(self.temp.name) / "cache")
+        env = rclone_environment(self.server.server_port, "test-token")
+        process = subprocess.Popen(args, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        def request(method, path, body=None):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.request(method, path, body=body)
+                response = conn.getresponse()
+                return response.status, response.read()
+            finally:
+                conn.close()
+        try:
+            for _ in range(50):
+                try:
+                    await asyncio.to_thread(request, "OPTIONS", "/")
+                    break
+                except OSError:
+                    await asyncio.sleep(0.1)
+            payload = b"sample video payload"
+            self.assertIn((await asyncio.to_thread(request, "PUT", "/pending.bin", payload))[0], (200, 201, 204))
+            await asyncio.wait_for(entered.wait(), 8)
+            self.assertIsNone(self.vault.lookup_child(ROOT, "pending.bin"))
+            self.assertEqual((200, payload), await asyncio.to_thread(request, "GET", "/pending.bin"))
+            release.set()
+            for _ in range(80):
+                if self.vault.lookup_child(ROOT, "pending.bin") is not None:
+                    break
+                await asyncio.sleep(0.1)
+            self.assertIsNotNone(self.vault.lookup_child(ROOT, "pending.bin"))
+        finally:
+            release.set()
+            process.terminate()
+            try:
+                await asyncio.to_thread(process.wait, 5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                await asyncio.to_thread(process.wait, 5)
 
     async def test_empty_file_and_oversize(self):
         self.assertEqual(201, (await self.request("PUT", "/empty.txt", b""))[0])

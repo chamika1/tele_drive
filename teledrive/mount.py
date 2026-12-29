@@ -84,7 +84,7 @@ def cache_arguments(cache):
     # Keep the existing per-vault cache identity so queued writes are not abandoned.
     # Full mode also caches read ranges and enables bounded sequential read-ahead.
     return ["--vfs-cache-mode", "full", "--cache-dir", str(cache),
-            "--vfs-write-back", "0s", "--vfs-cache-max-age", "1h",
+            "--vfs-write-back", "3s", "--vfs-cache-max-age", "1h",
             "--vfs-cache-max-size", "8G", "--vfs-cache-poll-interval", "1m",
             "--buffer-size", "8M", "--vfs-read-ahead", "32M",
             "--vfs-read-chunk-size", "32M", "--vfs-read-chunk-size-limit", "128M",
@@ -200,7 +200,7 @@ async def run_mount(drive, writable, secret, *, emit, stop=None, background=Fals
             server.server_close()
             if thread and thread.is_alive():
                 thread.join(timeout=2)
-            server.cache_data = None
+            server.clear_cache()
         if writable and process:
             emit("note", "Verify copied files in the vault before deleting originals. Pending cache writes may remain.")
         await client.disconnect()
