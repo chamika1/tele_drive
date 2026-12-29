@@ -1,0 +1,129 @@
+# TeleDrive
+
+**Your personal Telegram cloud drive for Windows — v0.1.0 (developer preview).**
+
+TeleDrive is a standalone Python desktop client. It stores encrypted files and an encrypted, recoverable catalog in a dedicated private Telegram channel that you own. No VPS, external database or Telegram bot is required.
+
+**Not an official Telegram product.** This is a first release, not a guaranteed backup service or a promise of unlimited capacity. Use small non-sensitive test files first, keep independent backups, and follow Telegram's API terms and rate limits.
+
+## Features
+
+- Windows desktop file manager: folders, upload multiple files, download, rename, move, filter, and reversible trash.
+- AES-256-GCM authenticated encryption using a Scrypt-derived vault key. Plaintext file names, contents and catalog are not uploaded.
+- Large files are split into 32 MiB authenticated blocks. A downloaded file is checked against its SHA-256 digest before it is published to the destination.
+- The cloud catalog is append-only and encrypted; recover from another PC with your Telegram account and vault passphrase.
+- API credentials and Telegram session protected locally using the current Windows user's DPAPI. The vault passphrase is not stored.
+- An experimental **read-only** Windows Explorer drive through local WebDAV + rclone + WinFsp, with authenticated byte-range reads. Writing is done in the desktop app.
+
+## 1. Install
+
+Requirements: Windows 10/11, Python 3.12 (including Tcl/Tk), internet, personal Telegram account. The desktop manager needs only Telethon and cryptography.
+
+1. Download/install [Python 3.12](https://www.python.org/downloads/windows/) with the Python launcher.
+2. Download this repo as ZIP and extract it, or clone:
+
+   ```powershell
+   git clone https://github.com/chamika1/tele_drive.git
+   cd tele_drive
+   ```
+
+3. Visit [my.telegram.org](https://my.telegram.org/) → API development tools. Create a Desktop application and keep the API ID and API hash private.
+4. Double-click **setup.bat**. It creates an isolated Python virtual environment, installs dependencies and launches the interactive setup.
+5. Choose **1** for a new vault. Enter your API ID/hash, phone number, Telegram login code and two-step verification password (if enabled) **only in your local terminal**.
+6. Create a long, unique vault passphrase (16+ characters, preferably a password-manager-generated passphrase). Save it somewhere secure. Confirm creating a dedicated private channel called TeleDrive Vault.
+7. Double-click **start.bat** and unlock with your vault passphrase.
+
+Keep the vault channel ID and passphrase for recovery. **Never send your API hash, Telegram login code, password, session, or vault passphrase in GitHub issues, logs, or chat.**
+
+To run manually from the extracted repository:
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m teledrive.setup
+.\.venv\Scripts\python.exe -m teledrive
+```
+
+## 2. Use the desktop app
+
+- **Upload:** choose one or more files. Original local files are not deleted.
+- **New folder:** create a folder in the current location. Double-click a folder to enter it; Up returns to the parent.
+- **Download:** select a file, choose a new local filename, then wait for integrity verification. Existing destinations are not overwritten.
+- **Rename / Move:** changes the encrypted catalog without re-uploading file blocks.
+- **Trash / Restore:** reversible catalog operations. No Telegram messages are permanently deleted in v0.1.
+- **Refresh:** reload the latest catalog. Required if another writer changed it or an index upload has an uncertain outcome.
+- The displayed usage is logical visible file size, not a Telegram quota or total channel space.
+
+Transfers are sequential. If a batch fails, previously successful files remain saved. A failed upload may leave unreferenced encrypted blocks; v0.1 intentionally does not purge them automatically.
+
+## 3. Optional experimental Explorer mount (read-only)
+
+The core app works without rclone or WinFsp. For a mapped drive in File Explorer:
+
+1. Install [WinFsp](https://winfsp.dev/rel/).
+2. Download [rclone](https://rclone.org/downloads/) from the official site and add its directory to your user PATH; open a new terminal and check `rclone version`.
+3. Close the desktop app. Double-click **mount.bat**.
+4. Enter a free drive letter (default T:) and your vault passphrase. Keep the console open.
+5. Open This PC in Explorer and look for TeleDrive (T:). You can browse and copy files **from** it.
+6. Press Ctrl+C in the mount console to unmount. Wait for it to finish before opening the desktop app.
+
+This mounts a snapshot of the catalog at startup, without exposing a network-accessible HTTP server. The WebDAV server binds to 127.0.0.1, requires a newly generated bearer token and rejects mutations. Rclone is started with read-only mode and VFS disk caching disabled. The server keeps the latest authenticated block in RAM for range reads. Windows/other apps may still cache thumbnails or open files locally. **The mount is experimental and has not been verified with Windows, WinFsp or rclone in a real account environment yet.** It is not a writable filesystem, not a backup/sync service and not intended for running programs from the mounted drive.
+
+## 4. Recovery or reconnect
+
+If changing PCs or the Telegram session expires, run setup again and choose **2**. Select the exact existing private vault channel ID, then enter its original passphrase. The setup verifies the encrypted catalog before replacing your local connection. Use the original Telegram account that owns the channel.
+
+The local credential file is at `%LOCALAPPDATA%\TeleDrive\credentials.dpapi`. It is bound to the current Windows user. Do not copy or publish it; use recovery on a different computer. You can revoke a compromised Telegram session in Telegram Settings → Devices. The vault passphrase is independent of Telegram's password; loss of the passphrase means loss of access to the encrypted files.
+
+If the channel or its messages are deleted, access is lost. Do not manually delete/edit the catalog or encrypted block messages. Private channel encryption alone is not end-to-end encryption; application encryption is performed before upload. Telegram can still observe account/channel membership, upload sizes, object count and timing. This software has not undergone an external security audit.
+
+## 5. Design
+
+```text
+Desktop GUI (Tkinter)       File Explorer (optional, read-only)
+         |                            |
+         |                   WinFsp / rclone
+         |                   Loopback WebDAV
+         +------------+---------------+
+                      |
+              Vault engine (async)
+                      |
+        AES-256-GCM + encrypted catalog
+                      |
+            Telethon / Telegram API
+                      |
+             Dedicated private channel
+```
+
+- `teledrive/vault.py`: catalog, transactional snapshots, file/folder operations.
+- `teledrive/crypto.py`: versioned envelope, Scrypt and authenticated AES-GCM.
+- `teledrive/backend.py`: Telegram transport, private channel verification.
+- `teledrive/config.py`: Windows DPAPI and local single-instance lock.
+- `teledrive/setup.py`: account login, channel creation, recovery.
+- `teledrive/app.py`: lightweight desktop UI and background worker.
+- `teledrive/webdav.py`, `mount.py`: experimental read-only Explorer adapter.
+- `tests/`: in-memory cloud simulation, integrity and HTTP tests.
+
+The catalog is authoritative on Telegram, not a local SQLite database. All changes append a new authenticated catalog after blocks are uploaded. The latest valid index must authenticate; the app does not silently fall back after corruption. A stale writer is detected before commit; this is **not** a distributed lock, so use one writer/PC at a time. Old index snapshots and trashed data consume storage. A malicious/accidental deletion of the latest catalog across restarts cannot be detected reliably. The first catalog format has an 8 MiB metadata ceiling.
+
+## Tests
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+```
+
+Unit tests use an in-memory transport and local HTTP requests. When rclone is installed, an integration test also exercises its real WebDAV list and full/partial read commands. They cover encryption/recovery, multiple blocks, tampering, wrong passphrase, no overwrite, folder lifecycle, catalog conflicts and uncertain commits, HTTP auth/ranges and read-only access. They do not require access to Telegram.
+
+## Roadmap
+
+- Windows/live Telegram integration and real-device mount tests.
+- Native writable virtual drive, streaming block cache, safe transfer cancellation/resume.
+- Optional duplicate detection and automatic encrypted orphan cleanup, after reliable retention and recovery design.
+- Better UI workflow and signed Windows installer.
+
+## References
+
+- [Telethon stable documentation](https://docs.telethon.dev/en/stable/)
+- [Telegram API terms](https://core.telegram.org/api/terms)
+- [rclone mount documentation](https://rclone.org/commands/rclone_mount/)
+- [rclone WebDAV backend](https://rclone.org/webdav/)
