@@ -1,6 +1,6 @@
 # TeleDrive security policy
 
-TeleDrive is a personal, experimental Windows application, not an independently audited backup service. The current developer preview is v0.2.0. Use a separate test channel and files first.
+TeleDrive is a personal, experimental Windows application, not an independently audited backup service. The current developer preview is v0.3.0. Use a separate test channel and files first.
 
 ## Security model
 
@@ -10,6 +10,7 @@ TeleDrive is a personal, experimental Windows application, not an independently 
 - Credentials are protected by Windows user-scope DPAPI, and vault passphrases are not intentionally persisted. Python does not guarantee secure zeroization of all in-memory copies.
 - The backend verifies the selected channel's identity, ownership and private status before catalog access and each upload.
 - WebDAV is optional, loopback-only, read-only by default, authenticated by a random per-mount token, with bounded concurrency, request size, path and range validation. Writable mode requires explicit opt-in, serializes mutations, validates destination paths and commits authenticated catalogs after encrypted uploads complete. No request XML is parsed.
+- The optional visible tray controller can be started at Windows login through an explicit per-user startup checkbox. It contains no secrets in the registry, does not auto-unlock, and only retries limited transient connection failures. No network control API or additional dependency is introduced.
 - Runtime and build dependencies are version-pinned and SHA-256 hash-locked. Review Dependabot proposals; never merge dependency updates without regenerating locks and testing.
 
 ## What this cannot protect against
@@ -65,4 +66,4 @@ Reinstall into a clean application environment, audit the actual resolved packag
 
 ## Reporting a security issue
 
-Contact the repository owner privately (use GitHub private vulnerability reporting if enabled). Include affected release, impact, and a minimal non-sensitive description. Do not attach live vault data, sessions, secrets, personal information, or attack tooling to a public issue. See [SECURITY_REVIEW.md](SECURITY_REVIEW.md) for the historical v0.1.1 review scope and limitations; v0.2.0 adds writable-mount behavior and regression tests, not an independent security audit.
+Contact the repository owner privately (use GitHub private vulnerability reporting if enabled). Include affected release, impact, and a minimal non-sensitive description. Do not attach live vault data, sessions, secrets, personal information, or attack tooling to a public issue. See [SECURITY_REVIEW.md](SECURITY_REVIEW.md) for the historical v0.1.1 review scope and limitations; v0.2.0/v0.3.0 add writable-mount and background-controller behavior and regression tests, not an independent security audit. Windows tray/startup/shutdown integration remains unverified.

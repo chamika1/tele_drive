@@ -48,9 +48,11 @@ def byte_range(value, size):
 class DAVServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, vault, loop, token, writable=False, on_commit=None):
+    def __init__(self, vault, loop, token, writable=False, on_commit=None, on_progress=None, on_write_error=None):
         self.writable = writable
         self.on_commit = on_commit
+        self.on_progress = on_progress
+        self.on_write_error = on_write_error
         self.write_lock = threading.Lock()
         self.writes_idle = threading.Event()
         self.writes_idle.set()
@@ -145,19 +147,22 @@ class DAVServer(ThreadingHTTPServer):
         self.segments(header)
         return header
 
+    def notify(self, callback, *args):
+        if callback is not None:
+            try:
+                callback(*args)
+            except Exception:
+                pass
+
     def commit(self, coroutine):
         future = asyncio.run_coroutine_threadsafe(coroutine, self.loop)
         try:
             result = future.result()
         except BaseException:
             future.cancel()
+            self.notify(self.on_write_error)
             raise
-        if self.on_commit is not None:
-            # Notification failure must not turn a successful cloud write into failure.
-            try:
-                self.on_commit()
-            except Exception:
-                pass
+        self.notify(self.on_commit)
         return result
 
     async def decrypted_block(self, ident, number):
@@ -423,8 +428,10 @@ class DAVHandler(BaseHTTPRequestHandler):
             # The HTTP socket is read only by the delegated thread while the
             # request thread waits for the cloud commit. No local staging file.
             return await asyncio.to_thread(self.rfile.read, length)
+        self.server.notify(self.server.on_progress, 0, self.body_length)
         ident, replaced = self.server.commit(self.server.vault.upload_stream(
-            parent, name, self.body_length, reader, overwrite=True))
+            parent, name, self.body_length, reader, overwrite=True,
+            progress=lambda done, total: self.server.notify(self.server.on_progress, done, total)))
         self.reply(204 if replaced else 201, {"ETag": '"' + self.server.vault.item(ident)["sha256"] + '"'})
 
     def do_PUT(self):

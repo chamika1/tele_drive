@@ -133,6 +133,19 @@ class WritableDAVTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(old_id, self.vault.lookup_child(ROOT, "old.txt"))
         self.assertFalse(self.vault.item(old_id)["trashed"])
 
+    async def test_progress_reports_uploaded_encrypted_blocks_then_commit(self):
+        events = []
+        self.server.on_progress = lambda done, total: events.append(("progress", done, total))
+        self.server.on_commit = lambda: events.append(("commit",))
+        self.server.on_write_error = lambda: events.append(("error",))
+        self.assertEqual(201, (await self.request("PUT", "/progress.bin", b"123456789"))[0])
+        self.assertEqual([("progress", 0, 9), ("progress", 8, 9), ("progress", 9, 9),
+                          ("commit",)], events)
+        events.clear()
+        self.backend.fail_block = True
+        self.assertEqual(503, (await self.request("PUT", "/fail.bin", b"fail"))[0])
+        self.assertEqual([("progress", 0, 4), ("error",)], events)
+
     async def test_empty_file_and_oversize(self):
         self.assertEqual(201, (await self.request("PUT", "/empty.txt", b""))[0])
         self.assertEqual(b"", (await self.request("GET", "/empty.txt"))[2])

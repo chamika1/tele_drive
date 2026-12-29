@@ -1,6 +1,6 @@
 # TeleDrive
 
-**Your personal Telegram cloud drive for Windows — v0.2.0 (experimental writable drive).**
+**Your personal Telegram cloud drive for Windows — v0.3.0 (experimental writable drive + background controller).**
 
 TeleDrive is a standalone Python desktop client. It stores encrypted files and an encrypted, recoverable catalog in a dedicated private Telegram channel that you own. No VPS, external database or Telegram bot is required.
 
@@ -15,6 +15,7 @@ TeleDrive is a standalone Python desktop client. It stores encrypted files and a
 - Large files are split into 32 MiB authenticated blocks. A downloaded file is checked against its SHA-256 digest before it is published to the destination.
 - The cloud catalog is append-only and encrypted; recover from another PC with your Telegram account and vault passphrase.
 - API credentials and Telegram session protected locally using the current Windows user's DPAPI. The vault passphrase is not stored.
+- Optional Windows-login launcher and notification-area controller with interactive unlock, bounded reconnect, transfer activity, and no visible PowerShell window.
 - An experimental Windows Explorer drive through local WebDAV + rclone + WinFsp: opt-in read/write mode supports copy/paste, new folders, rename, move, overwrite and reversible deletion. Read-only remains the default.
 
 ## 1. Install
@@ -84,6 +85,21 @@ The WebDAV server binds to 127.0.0.1, requires a new random bearer token per mou
 The real rclone client has been tested against the local WebDAV adapter and synthetic cloud storage on Linux. The new writable mode has **not yet been tested with Windows Explorer/WinFsp and a live Telegram account**. Start with disposable test files and keep independent backups.
 
 
+### Background controller and Windows startup (v0.3.0)
+
+1. Close the desktop app and unmount any console mount before switching.
+2. Run `tray.bat` (or double-click it). A small TeleDrive control window opens, without a persistent console.
+3. Select your drive letter. Tick **Allow file changes** if you need writable mode, acknowledge the plaintext local-cache warning, and click **Unlock & connect**. Enter the existing vault passphrase.
+4. Click **Open drive** when connected. **Minimize to tray** or close the window to keep the mount running. Click the notification-area icon to reopen controls (it may be under the hidden-icons arrow).
+5. Tick **Start with Windows (ask to unlock)** to opt into the current user's Windows startup entry; uncheck to remove it. This does not save credentials or unlock the vault automatically. Each Windows login starts a visible locked controller.
+6. Close open files and verify uploads before selecting **Disconnect** or **Quit TeleDrive**. A disconnected controller does not block the desktop file manager.
+
+Automatic reconnect is limited to three retries for a lost mount or transient connection exceptions while unlocked. Telethon also reconnects its transport. Integrity, account, or uncertain-commit errors stop the mount and require manual verification. The passphrase is kept in process memory only while connecting/retrying, never persisted in a registry value or file. The startup entry contains only the Python GUI launcher path and is user-controlled; disable it before deleting/moving the installation.
+
+The progress bar counts encrypted blocks uploaded for the active HTTP PUT, followed by a distinct catalog-commit message. It cannot see all locally queued rclone files or prove their remote durability. Do not treat a full progress bar or connection indicator as a backup guarantee. After a disconnect or crash, incomplete writes may remain in the local cache. Retain original files and verify through the vault.
+
+The tray controller uses Windows system APIs and Tk, with no new package dependencies. Tests simulate reconnect policies and actual rclone WebDAV writes on Linux. **Windows notification-area icon, startup, hidden console shutdown, WinFsp and live-account reconnect are not yet verified on Windows.** If the tray icon is not available, the window minimizes to the taskbar instead. For troubleshooting, use the existing `mount.bat` console launcher.
+
 ## 4. Recovery or reconnect
 
 If changing PCs or the Telegram session expires, run setup again and choose **2**. Select the exact existing private vault channel ID, then enter its original passphrase. The setup verifies the encrypted catalog before replacing your local connection. Use the original Telegram account that owns the channel.
@@ -120,6 +136,7 @@ Desktop GUI (Tkinter)       File Explorer (optional, read/write)
 - `teledrive/setup.py`: account login, channel creation, recovery.
 - `teledrive/app.py`: lightweight desktop UI and background worker.
 - `teledrive/webdav.py`, `mount.py`: experimental authenticated Explorer adapter.
+- `teledrive/tray.py`, `tray_native.py`, `console_stop.py`: optional Windows controller, notification icon and controlled child-console shutdown.
 - `tests/`: in-memory cloud simulation, integrity and HTTP tests.
 
 The catalog is authoritative on Telegram, not a local SQLite database. All changes append a new authenticated catalog after blocks are uploaded. The latest valid index must authenticate; the app does not silently fall back after corruption. A stale writer is detected before commit; this is **not** a distributed lock, so use one writer/PC at a time. Old index snapshots and trashed data consume storage. A local trusted-head receipt detects previously observed rollback across restarts, but fresh-PC recovery or a deleted/compromised checkpoint cannot prove freshness. The catalog is limited to 128 folder nesting levels. The first catalog format has an 8 MiB metadata ceiling.
@@ -131,6 +148,17 @@ The catalog is authoritative on Telegram, not a local SQLite database. All chang
 ```
 
 Unit tests use an in-memory transport and local HTTP requests. When rclone is installed, an integration test also exercises its real WebDAV list, full/partial read, mkdir, upload, copy, move and delete commands. They cover encryption/recovery, multiple blocks, tampering, wrong passphrase, no overwrite, folder lifecycle, catalog conflicts and uncertain commits, HTTP auth/ranges, read-only access, writable operations, failed writes and recovery. They do not require access to Telegram.
+
+## Upgrading from v0.2.0 to v0.3.0
+
+Unmount the old drive and close the desktop app. From the cloned repository:
+
+```powershell
+git pull origin main
+.\tray.bat
+```
+
+Use the existing account, vault and passphrase. Existing encrypted data and dependency locks are unchanged. The original console launcher still works.
 
 ## Upgrading from v0.1.1 to v0.2.0
 

@@ -385,7 +385,7 @@ class Vault:
         await self._commit(candidate)
         return replaced
 
-    async def _encrypt_stream(self, ident, length, reader):
+    async def _encrypt_stream(self, ident, length, reader, progress=None):
         """Read exactly the declared bytes, encrypt each block, and authenticate a digest."""
         if type(length) is not int or length < 0:
             raise VaultError("Invalid upload length.")
@@ -400,9 +400,14 @@ class Vault:
                 self.backend.channel_id, ident, len(blocks), self.format_version))
             blocks.append(await self.backend.put_block(blob))
             remaining -= expected
+            if progress is not None:
+                try:
+                    progress(length - remaining, length)
+                except Exception:
+                    pass
         return {"size": length, "blocks": blocks, "sha256": digest.hexdigest()}
 
-    async def upload_stream(self, parent, name, length, reader, overwrite=False):
+    async def upload_stream(self, parent, name, length, reader, overwrite=False, progress=None):
         """Publish only after every declared byte and the encrypted catalog are committed."""
         self._require_current()
         existing = self._destination(parent, name, "file", overwrite)
@@ -414,7 +419,7 @@ class Vault:
         candidate["nodes"][ident] = self._new_node("file", parent, name) | {
             "size": 0, "blocks": [], "sha256": hashlib.sha256(b"").hexdigest()}
         check_index(candidate)
-        metadata = await self._encrypt_stream(ident, length, reader)
+        metadata = await self._encrypt_stream(ident, length, reader, progress)
         candidate["nodes"][ident].update(metadata)
         await self._commit(candidate)
         return ident, existing is not None

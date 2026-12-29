@@ -153,9 +153,12 @@ class LocalCheckpoint:
 
 class InstanceLock:
     """Prevents concurrent operations from multiple instances on one Windows PC."""
+    def __init__(self, *, tray=False):
+        self.filename = "tray.lock" if tray else "instance.lock"
+
     def __enter__(self):
         import msvcrt
-        self.file = (data_dir() / "instance.lock").open("a+b")
+        self.file = (data_dir() / self.filename).open("a+b")
         self.file.seek(0, os.SEEK_END)
         if self.file.tell() == 0:
             self.file.write(b"0")
