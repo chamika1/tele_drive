@@ -1,6 +1,24 @@
-# TeleDrive
+# TeleDrive — Encrypted Telegram Cloud Drive for Windows
 
-**Your personal Telegram cloud drive for Windows — v0.3.0 (experimental writable drive + background controller).**
+[![GitHub stars](https://img.shields.io/github/stars/chamika1/tele_drive?style=social)](https://github.com/chamika1/tele_drive/stargazers) [![GitHub forks](https://img.shields.io/github/forks/chamika1/tele_drive?style=social)](https://github.com/chamika1/tele_drive/forks) [![Follow developer](https://img.shields.io/github/followers/chamika1?style=social)](https://github.com/chamika1)
+
+**Turn your private Telegram channel into an encrypted personal cloud drive on Windows 10/11.**
+
+[Download source](https://github.com/chamika1/tele_drive/archive/refs/heads/main.zip) · [Installation](#1-install) · [Explorer drive](#3-optional-experimental-explorer-mount-readwrite-or-read-only) · [Report an issue](https://github.com/chamika1/tele_drive/issues) · [Security](SECURITY.md)
+
+TeleDrive v0.3.0 is a developer preview of a Python desktop file manager and experimental virtual drive. Use your own Telegram account, client-side encryption, and optional rclone/WinFsp integration without hosting a VPS.
+
+If TeleDrive is useful to you, consider starring the repository or [following the developer](https://github.com/chamika1) for future updates.
+
+### Quick overview
+
+| Capability | Support |
+| --- | --- |
+| Encrypted Telegram file storage | AES-256-GCM |
+| Windows File Explorer integration | Experimental WebDAV drive |
+| Background operation | Optional tray controller |
+| Startup | Interactive unlock |
+| Recovery | Existing account and vault passphrase |
 
 TeleDrive is a standalone Python desktop client. It stores encrypted files and an encrypted, recoverable catalog in a dedicated private Telegram channel that you own. No VPS, external database or Telegram bot is required.
 
