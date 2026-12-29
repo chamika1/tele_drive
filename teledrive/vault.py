@@ -19,6 +19,7 @@ from .crypto import (
 )
 
 from .checkpoint import Checkpoint, Head, MAX_COUNTER, require_forward
+from .source_files import check_source, check_source_stat, source_call
 
 ROOT = "root"
 MAX_TIMESTAMP = 4102444800  # 2100-01-01 UTC; supported by Windows datetime
@@ -496,25 +497,22 @@ class Vault:
         self._require_current()
         path = Path(path)
         self._available(parent, path.name)
-        if path.is_symlink() or not path.is_file():
-            raise VaultError("Select an existing regular file, not a symbolic link.")
+        check_source(path)
         await self._verify_cloud_head()
         ident = uuid.uuid4().hex
         blocks = []
         digest = hashlib.sha256()
         done = 0
-        with path.open("rb") as source:
-            before = os.fstat(source.fileno())
-            if not stat.S_ISREG(before.st_mode):
-                raise VaultError("Only regular files can be uploaded.")
+        with source_call(path.open, "rb") as source:
+            before = check_source_stat(source_call(os.fstat, source.fileno()))
             progress(0, before.st_size, "Uploading encrypted blocks")
-            while data := source.read(CHUNK_SIZE):
+            while data := source_call(source.read, CHUNK_SIZE):
                 digest.update(data)
                 blob = seal(self.block_key, data, block_aad(self.backend.channel_id, ident, len(blocks), self.format_version))
                 blocks.append(await self.backend.put_block(blob))
                 done += len(data)
                 progress(done, before.st_size, "Uploading encrypted blocks")
-            after = os.fstat(source.fileno())
+            after = source_call(os.fstat, source.fileno())
         if done != before.st_size or after.st_size != before.st_size or after.st_mtime_ns != before.st_mtime_ns:
             raise VaultError("Source changed during upload; no file was added to the catalog.")
         candidate = copy.deepcopy(self.index)

@@ -1,12 +1,14 @@
 # TeleDrive — Encrypted Telegram Cloud Drive for Windows
 
+![TeleDrive project banner: encrypted Telegram cloud drive for Windows](docs/assets/social-preview.png)
+
 [![GitHub stars](https://img.shields.io/github/stars/chamika1/tele_drive?style=social)](https://github.com/chamika1/tele_drive/stargazers) [![GitHub forks](https://img.shields.io/github/forks/chamika1/tele_drive?style=social)](https://github.com/chamika1/tele_drive/forks) [![Follow developer](https://img.shields.io/github/followers/chamika1?style=social)](https://github.com/chamika1)
 
 **Turn your private Telegram channel into an encrypted personal cloud drive on Windows 10/11.**
 
-[Download source](https://github.com/chamika1/tele_drive/archive/refs/heads/main.zip) · [Installation](#1-install) · [Explorer drive](#3-optional-experimental-explorer-mount-readwrite-or-read-only) · [Report an issue](https://github.com/chamika1/tele_drive/issues) · [Security](SECURITY.md)
+[Download source](https://github.com/chamika1/tele_drive/archive/refs/heads/main.zip) · [Installation](#1-install) · [Explorer drive](#3-optional-experimental-explorer-mount-readwrite-or-read-only) · [Report an issue](https://github.com/chamika1/tele_drive/issues) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Contribute](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 
-TeleDrive v0.3.0 is a developer preview of a Python desktop file manager and experimental virtual drive. Use your own Telegram account, client-side encryption, and optional rclone/WinFsp integration without hosting a VPS.
+TeleDrive v0.3.1 is a developer preview of a Python desktop file manager and experimental virtual drive. Use your own Telegram account, client-side encryption, and optional rclone/WinFsp integration without hosting a VPS.
 
 If TeleDrive is useful to you, consider starring the repository or [following the developer](https://github.com/chamika1) for future updates.
 
@@ -118,6 +120,10 @@ The progress bar counts encrypted blocks uploaded for the active HTTP PUT, follo
 
 The tray controller uses Windows system APIs and Tk, with no new package dependencies. Tests simulate reconnect policies and actual rclone WebDAV writes on Linux. **Windows notification-area icon, startup, hidden console shutdown, WinFsp and live-account reconnect are not yet verified on Windows.** If the tray icon is not available, the window minimizes to the taskbar instead. For troubleshooting, use the existing `mount.bat` console launcher.
 
+## Troubleshooting
+
+Copy error **0x8007016A** or an online-only source? See [safe source-file recovery](docs/TROUBLESHOOTING.md). TeleDrive cannot repair a source provider that fails before Explorer delivers the file. The desktop uploader now checks local file availability and reports this error without publishing incomplete files.
+
 ## 4. Recovery or reconnect
 
 If changing PCs or the Telegram session expires, run setup again and choose **2**. Select the exact existing private vault channel ID, then enter its original passphrase. The setup verifies the encrypted catalog before replacing your local connection. Use the original Telegram account that owns the channel.
@@ -167,6 +173,10 @@ The catalog is authoritative on Telegram, not a local SQLite database. All chang
 
 Unit tests use an in-memory transport and local HTTP requests. When rclone is installed, an integration test also exercises its real WebDAV list, full/partial read, mkdir, upload, copy, move and delete commands. They cover encryption/recovery, multiple blocks, tampering, wrong passphrase, no overwrite, folder lifecycle, catalog conflicts and uncertain commits, HTTP auth/ranges, read-only access, writable operations, failed writes and recovery. They do not require access to Telegram.
 
+## Upgrading from v0.3.0 to v0.3.1
+
+Close the tray, mount and desktop application; run `git pull origin main` and reopen `tray.bat` or `start.bat`. Keep the existing account and passphrase. No new setup or vault migration is required.
+
 ## Upgrading from v0.2.0 to v0.3.0
 
 Unmount the old drive and close the desktop app. From the cloned repository:
@@ -192,6 +202,10 @@ Choose writable mode with **y** and enter your existing vault passphrase. Your e
 ## Upgrading from v0.1.0
 
 Close TeleDrive and download the updated source. Run `setup.bat --dependencies-only` to install the updated hash-locked dependencies without changing account settings. Then run `start.bat` (use setup recovery option 2 only if reconnecting). Keep the existing DPAPI files and vault passphrase. Your old TDV1 vault remains readable/writable; its cryptographic format is not silently migrated. New vaults use TDV2, which older app versions cannot open. Update every client and use a single writer. The first successful v0.1.1 open enrolls the current authenticated catalog as the local trusted head.
+
+## Contributing
+
+Help improve Windows compatibility, tests and documentation. Read the [contributor guide](CONTRIBUTING.md), use [issues](https://github.com/chamika1/tele_drive/issues) for non-security feedback, and follow the [security policy](SECURITY.md) for vulnerabilities.
 
 ## Roadmap
 

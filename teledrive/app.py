@@ -11,6 +11,7 @@ from pathlib import Path
 from .backend import open_account
 from .config import load_config, save_config, InstanceLock, LocalCheckpoint
 from .crypto import VaultError
+from .source_files import is_provider_unavailable, RECOVERY
 from .vault import ROOT, Vault
 
 BG = "#f2f5f9"
@@ -28,6 +29,8 @@ def size_text(size):
 
 
 def friendly_error(exc):
+    if is_provider_unavailable(exc):
+        return RECOVERY
     if isinstance(exc, VaultError):
         return str(exc)
     if type(exc).__name__ == "FloodWaitError":
