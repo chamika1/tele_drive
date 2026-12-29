@@ -12,6 +12,12 @@ TeleDrive v0.3.1 is a developer preview of a Python desktop file manager and exp
 
 If TeleDrive is useful to you, consider starring the repository or [following the developer](https://github.com/chamika1) for future updates.
 
+## 30-second demo
+
+[![TeleDrive desktop demo — sample files and reversible trash](docs/assets/demo-preview-linux.gif)](docs/assets/demo-preview-linux.mp4)
+
+[Watch the full-resolution 30-second MP4](docs/assets/demo-preview-linux.mp4). Silent Linux desktop UI demonstration with sample data; not a live Telegram or Windows Explorer performance test.
+
 ### Quick overview
 
 | Capability | Support |
