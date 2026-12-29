@@ -12,7 +12,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from teledrive.vault import Vault, ROOT
-from teledrive.webdav import DAVServer, byte_range
+from teledrive.webdav import DAVServer, byte_range, MAX_CLIENTS
 from test_vault import MemoryBackend, PASSPHRASE
 
 
@@ -63,6 +63,29 @@ class DAVTests(unittest.IsolatedAsyncioTestCase):
     async def test_requires_auth(self):
         status, _, _ = await self.request("GET", "/example%20file.txt", auth=False)
         self.assertEqual(401, status)
+
+    async def test_wrong_token_and_host(self):
+        status, _, _ = await self.request("GET", "/example%20file.txt", {"Authorization": "Bearer invalid"}, auth=False)
+        self.assertEqual(401, status)
+        status, _, _ = await self.request("OPTIONS", "/", {"Host": "not-loopback"})
+        self.assertEqual(400, status)
+
+    async def test_bounded_worker_capacity(self):
+        # Exercise overload handling deterministically without flooding sockets.
+        for _ in range(MAX_CLIENTS):
+            self.assertTrue(self.server.slots.acquire(blocking=False))
+        try:
+            status, _, _ = await self.request("OPTIONS", "/")
+            self.assertEqual(503, status)
+        finally:
+            for _ in range(MAX_CLIENTS):
+                self.server.slots.release()
+        status, _, _ = await self.request("OPTIONS", "/")
+        self.assertEqual(200, status)
+
+    async def test_oversize_request_metadata(self):
+        status, _, _ = await self.request("PROPFIND", "/", {"Content-Length": "100000"})
+        self.assertEqual(413, status)
 
     async def test_depth_one_lists_file(self):
         status, _, data = await self.request("PROPFIND", "/", {"Depth": "1"})

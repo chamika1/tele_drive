@@ -9,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .backend import open_account
-from .config import load_config, save_config, InstanceLock
+from .config import load_config, save_config, InstanceLock, LocalCheckpoint
 from .crypto import VaultError
 from .vault import ROOT, Vault
 
@@ -62,7 +62,7 @@ class Worker:
     async def connect(self, config, secret):
         client, backend = await open_account(config)
         try:
-            vault = await Vault.open(backend, secret)
+            vault = await Vault.open(backend, secret, LocalCheckpoint(config["user_id"], config["channel_id"]))
             # When Telegram migrates the session, persist the new protected session.
             save_config(config | {"session": client.session.save()})
         except BaseException:

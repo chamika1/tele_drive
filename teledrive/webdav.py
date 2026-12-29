@@ -14,17 +14,20 @@ import threading
 from urllib.parse import quote, unquote, urlsplit
 import xml.etree.ElementTree as ET
 
-from .crypto import CHUNK_SIZE, VaultError, block_aad, unseal
-from .vault import ROOT
+from .crypto import CHUNK_SIZE, AEAD_OVERHEAD, VaultError, block_aad, unseal
+from .vault import ROOT, validate_name
 
 DAV = "{DAV:}"
+MAX_CLIENTS = 8
+MAX_REQUEST_BODY = 64 * 1024
+MAX_PATH_LENGTH = 8192
 ET.register_namespace("d", "DAV:")
 
 
 def byte_range(value, size):
     """Return inclusive start/end, or raise ValueError for unsupported ranges."""
     match = re.fullmatch(r"bytes=(\d*)-(\d*)", value or "")
-    if not match or size == 0:
+    if not match or size == 0 or len(value) > 80:
         raise ValueError()
     start, end = match.groups()
     if not start:
@@ -48,19 +51,48 @@ class DAVServer(ThreadingHTTPServer):
         self.read_lock = threading.Lock()
         self.cache_key = None
         self.cache_data = None
+        self.slots = threading.BoundedSemaphore(MAX_CLIENTS)
         super().__init__(("127.0.0.1", 0), DAVHandler)
 
+    def process_request(self, request, client_address):
+        # Do not allocate an unbounded number of request threads on loopback.
+        if not self.slots.acquire(blocking=False):
+            try:
+                request.settimeout(1)
+                request.sendall(b"HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
     def find(self, request_path):
+        if len(request_path) > MAX_PATH_LENGTH:
+            raise ValueError()
         parsed = urlsplit(request_path)
         if parsed.scheme or parsed.netloc or parsed.query or parsed.fragment:
             raise ValueError()
-        path = unquote(parsed.path, errors="strict")
-        if not path.startswith("/") or "\\" in path:
+        path = parsed.path
+        if not path.startswith("/") or "//" in path or re.search(r"%(?![0-9a-fA-F]{2})", path):
             raise ValueError()
         ident = ROOT
-        for name in path.strip("/").split("/") if path.strip("/") else []:
-            if name in {"", ".", ".."}:
-                raise ValueError()
+        for raw_segment in path.strip("/").split("/") if path.strip("/") else []:
+            name = unquote(raw_segment, errors="strict")
+            try:
+                validate_name(name)
+            except VaultError as exc:
+                raise ValueError() from exc
             if ident != ROOT and self.vault.item(ident)["kind"] != "folder":
                 raise KeyError()
             matches = [i for i, n in self.vault.children(ident) if n["name"].casefold() == name.casefold()]
@@ -72,9 +104,12 @@ class DAVServer(ThreadingHTTPServer):
     async def decrypted_block(self, ident, number):
         node = self.vault.item(ident)
         encrypted = await self.vault.backend.get_block(node["blocks"][number])
-        data = unseal(self.vault.key, encrypted,
-                      block_aad(self.vault.backend.channel_id, ident, number))
-        if len(data) != min(CHUNK_SIZE, node["size"] - number * CHUNK_SIZE):
+        expected = min(CHUNK_SIZE, node["size"] - number * CHUNK_SIZE)
+        if not isinstance(encrypted, bytes) or len(encrypted) != expected + AEAD_OVERHEAD:
+            raise VaultError("Unexpected encrypted block length.")
+        data = unseal(self.vault.block_key, encrypted,
+                      block_aad(self.vault.backend.channel_id, ident, number, self.vault.format_version))
+        if len(data) != expected:
             raise VaultError("Cloud block length is incorrect.")
         return data
 
@@ -126,7 +161,7 @@ class DAVHandler(BaseHTTPRequestHandler):
 
     def setup(self):
         super().setup()
-        self.connection.settimeout(60)
+        self.connection.settimeout(15)
 
     def log_message(self, *_):
         # No logging of local filenames or the ephemeral token.
@@ -136,6 +171,8 @@ class DAVHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Connection", "close")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
         for key, value in (headers or {}).items():
             self.send_header(key, value)
         self.end_headers()
@@ -143,6 +180,25 @@ class DAVHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def authorize(self):
+        # Strictly reject ambiguous headers and request framing. No persistent HTTP
+        # connections are used and the server never interprets request XML.
+        for header in ("Host", "Authorization", "Range", "Depth", "Content-Length"):
+            if len(self.headers.get_all(header, [])) > 1:
+                self.reply(400)
+                return False
+        if self.headers.get_all("Transfer-Encoding") or self.headers.get_all("Expect"):
+            self.reply(400)
+            return False
+        length = self.headers.get("Content-Length", "0")
+        if not re.fullmatch(r"[0-9]{1,6}", length) or int(length) > MAX_REQUEST_BODY:
+            self.reply(413)
+            return False
+        if self.command != "PROPFIND" and int(length):
+            self.reply(400)
+            return False
+        if len(self.path) > MAX_PATH_LENGTH:
+            self.reply(414)
+            return False
         host = self.headers.get("Host")
         if host != f"127.0.0.1:{self.server.server_port}":
             self.reply(400)
@@ -159,6 +215,9 @@ class DAVHandler(BaseHTTPRequestHandler):
         except (ValueError, KeyError, UnicodeError):
             self.reply(404)
             return None
+
+    def version_string(self):
+        return "TeleDrive"
 
     def do_OPTIONS(self):
         if self.authorize():
@@ -206,6 +265,8 @@ class DAVHandler(BaseHTTPRequestHandler):
         self.send_header("Last-Modified", formatdate(node["modified"], usegmt=True))
         self.send_header("ETag", '"' + node["sha256"] + '"')
         self.send_header("Connection", "close")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
         if range_header:
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
         self.end_headers()

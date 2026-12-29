@@ -1,0 +1,4 @@
+# Reproducible build dependencies for the upstream pyaes source distribution.
+setuptools==84.2.1
+wheel==0.48.0
+pip==26.3

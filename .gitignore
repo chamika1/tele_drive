@@ -9,3 +9,9 @@ credentials.dpapi
 build/
 dist/
 .coverage
+# Local audit environments and protected state
+.audit-venv/
+*.dpapi
+*.session*
+*.part
+security-audit-output/

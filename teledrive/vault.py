@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import tempfile
 import time
 import uuid
@@ -13,11 +14,16 @@ from pathlib import Path
 from typing import Callable, Protocol
 
 from .crypto import (
-    CHUNK_SIZE, SALT_SIZE, VaultError, derive_key, index_salt,
-    open_index, seal_index, seal, unseal, block_aad,
+    CHUNK_SIZE, SALT_SIZE, AEAD_OVERHEAD, CURRENT_FORMAT, VaultError, derive_key, domain_key,
+    index_salt, index_version, open_index, seal_index, seal, unseal, block_aad,
 )
 
+from .checkpoint import Checkpoint, Head, MAX_COUNTER, require_forward
+
 ROOT = "root"
+MAX_TIMESTAMP = 4102444800  # 2100-01-01 UTC; supported by Windows datetime
+MAX_DEPTH = 128
+BIDI_CONTROLS = frozenset("\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
 Progress = Callable[[int, int, str], None]
 ID_PATTERN = re.compile(r"[0-9a-f]{32}\Z")
 HASH_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
@@ -36,10 +42,14 @@ class Backend(Protocol):
 
 
 def validate_name(name: str) -> str:
-    if (not isinstance(name, str) or not name or name in {".", ".."}
-            or name.endswith((" ", ".")) or len(name.encode("utf-16-le")) > 510
-            or any(ord(c) < 32 or c in '/\\:*?"<>|' for c in name)
-            or name.split(".")[0].upper() in RESERVED):
+    try:
+        valid_length = isinstance(name, str) and len(name.encode("utf-16-le")) <= 510
+    except UnicodeError:
+        valid_length = False
+    if (not valid_length or not name or name in {".", ".."}
+            or name.endswith((" ", "."))
+            or any(ord(c) < 32 or c in '/\\:*?"<>|' or c in BIDI_CONTROLS for c in name)
+            or name.split(".")[0].rstrip(" ").upper() in RESERVED):
         raise VaultError("Choose a valid Windows file or folder name.")
     return name
 
@@ -50,14 +60,15 @@ def validate_id(value):
 
 def check_index(index: dict) -> None:
     """Validate decrypted data before trusting paths, IDs, or file lengths."""
-    if (not isinstance(index, dict) or index.get("version") != 1
-            or type(index.get("generation")) is not int or index["generation"] < 0
+    if (not isinstance(index, dict) or type(index.get("version")) is not int or index["version"] != 1
+            or type(index.get("generation")) is not int or not 0 <= index["generation"] <= MAX_COUNTER
             or not isinstance(index.get("nodes"), dict)):
         raise VaultError("Invalid catalog format.")
     nodes = index["nodes"]
     if len(nodes) > 100_000:
         raise VaultError("Catalog has too many items.")
     siblings = set()
+    all_blocks = set()
     for ident, node in nodes.items():
         if not validate_id(ident) or not isinstance(node, dict):
             raise VaultError("Invalid catalog item.")
@@ -69,7 +80,7 @@ def check_index(index: dict) -> None:
                 (parent not in nodes or not isinstance(nodes[parent], dict)
                  or nodes[parent].get("kind") != "folder")):
             raise VaultError("Invalid catalog parent.")
-        if type(node.get("modified")) is not int or node["modified"] < 0:
+        if type(node.get("modified")) is not int or not 0 <= node["modified"] <= MAX_TIMESTAMP:
             raise VaultError("Invalid catalog timestamp.")
         if not node["trashed"]:
             unique = (parent, node["name"].casefold())
@@ -83,60 +94,110 @@ def check_index(index: dict) -> None:
             if (type(size) is not int or size < 0
                     or not isinstance(blocks, list)
                     or len(blocks) != (size + CHUNK_SIZE - 1) // CHUNK_SIZE
-                    or any(type(i) is not int or i <= 0 for i in blocks)
-                    or len(set(blocks)) != len(blocks)
+                    or any(type(i) is not int or not 1 <= i <= MAX_COUNTER for i in blocks)
+                    or len(set(blocks)) != len(blocks) or any(i in all_blocks for i in blocks)
                     or not isinstance(digest, str) or not HASH_PATTERN.fullmatch(digest)):
                 raise VaultError("Invalid file metadata.")
-    # Detect parent cycles in linear time.
-    complete = {ROOT}
+            all_blocks.update(blocks)
+    # Linear-time ancestry validation with a bound on expensive nested lookups.
+    depths = {ROOT: 0}
     for ident in nodes:
-        path = set()
-        while ident not in complete:
-            if ident in path:
+        path = []
+        seen = set()
+        while ident not in depths:
+            if ident in seen:
                 raise VaultError("Folder cycle in catalog.")
-            path.add(ident)
+            path.append(ident)
+            seen.add(ident)
+            if len(path) > MAX_DEPTH:
+                raise VaultError("Folder depth exceeds the security limit.")
             ident = nodes[ident]["parent"]
-        complete.update(path)
+        depth = depths[ident]
+        for child in reversed(path):
+            depth += 1
+            if depth > MAX_DEPTH:
+                raise VaultError("Folder depth exceeds the security limit.")
+            depths[child] = depth
 
 
 def empty_index():
     return {"version": 1, "generation": 0, "nodes": {}}
 
 
+def _unique_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("duplicate JSON key")
+        obj[key] = value
+    return obj
+
+
+def _reject_constant(_):
+    raise ValueError("invalid JSON constant")
+
+
 class Vault:
     def __init__(self, backend: Backend, key: bytes, salt: bytes,
-                 index: dict, head_id: int | None):
+                 index: dict, head: Head | None, checkpoint: Checkpoint | None = None,
+                 format_version: int = CURRENT_FORMAT):
         self.backend = backend
         self.key = key
+        self.format_version = format_version
+        self.block_key = domain_key(key, format_version, b"blocks")
         self.salt = salt
         self.index = index
-        self.head_id = head_id
+        self.head = head
+        self.checkpoint = checkpoint
         self.stale = False
 
+    @property
+    def head_id(self):
+        return self.head.message_id if self.head is not None else None
+
+    @staticmethod
+    def _receipt(index, message_id, salt, blob):
+        return Head(index["generation"], message_id, salt.hex(), hashlib.sha256(blob).hexdigest())
+
+    def _remember(self, head):
+        require_forward(self.head, head)
+        if self.checkpoint is not None:
+            require_forward(self.checkpoint.load(), head)
+            self.checkpoint.save(head)
+
     @classmethod
-    async def create(cls, backend: Backend, passphrase: str):
+    async def create(cls, backend: Backend, passphrase: str, checkpoint: Checkpoint | None = None):
+        if checkpoint is not None and checkpoint.load() is not None:
+            raise VaultError("A trusted vault already exists here. Refusing to overwrite history.")
         if await backend.latest_index() is not None:
             raise VaultError("This channel already contains a vault. Use recovery.")
         salt = os.urandom(SALT_SIZE)
-        vault = cls(backend, derive_key(passphrase, salt), salt, empty_index(), None)
+        vault = cls(backend, derive_key(passphrase, salt, CURRENT_FORMAT), salt,
+                    empty_index(), None, checkpoint, CURRENT_FORMAT)
         await vault._commit(vault.index)
         return vault
 
     @classmethod
-    async def open(cls, backend: Backend, passphrase: str):
+    async def open(cls, backend: Backend, passphrase: str, checkpoint: Checkpoint | None = None):
         latest = await backend.latest_index()
         if latest is None:
             raise VaultError("No TeleDrive index found in this channel.")
         message_id, blob = latest
         salt = index_salt(blob)
-        key = derive_key(passphrase, salt)
+        version = index_version(blob)
+        key = derive_key(passphrase, salt, version)
         index = cls._decode(backend, key, salt, blob)
-        return cls(backend, key, salt, index, message_id)
+        head = cls._receipt(index, message_id, salt, blob)
+        vault = cls(backend, key, salt, index, None, checkpoint, version)
+        vault._remember(head)
+        vault.head = head
+        return vault
 
     @staticmethod
     def _decode(backend, key, salt, blob):
         try:
-            index = json.loads(open_index(key, salt, backend.channel_id, blob))
+            index = json.loads(open_index(key, salt, backend.channel_id, blob),
+                               object_pairs_hook=_unique_object, parse_constant=_reject_constant)
         except (UnicodeError, ValueError, RecursionError) as exc:
             raise VaultError("Invalid encrypted catalog.") from exc
         check_index(index)
@@ -148,34 +209,51 @@ class Vault:
         if latest is None:
             raise VaultError("The cloud index is missing.")
         message_id, blob = latest
+        if index_version(blob) != self.format_version:
+            raise VaultError("Vault encryption format changed unexpectedly.")
         decoded = self._decode(self.backend, self.key, self.salt, blob)
-        if decoded["generation"] < self.index["generation"]:
-            raise VaultError("The cloud index appears to have rolled back.")
-        self.index, self.head_id = decoded, message_id
+        head = self._receipt(decoded, message_id, self.salt, blob)
+        self._remember(head)
+        self.index, self.head = decoded, head
         self.stale = False
 
     def _require_current(self):
         if self.stale:
             raise VaultError("Refresh the vault before making another change.")
 
+    async def _verify_cloud_head(self):
+        latest = await self.backend.latest_index()
+        if self.head is None:
+            if latest is not None:
+                self.stale = True
+                raise VaultError("A cloud index appeared; refusing to overwrite history.")
+        elif (latest is None or latest[0] != self.head_id
+                or hashlib.sha256(latest[1]).hexdigest() != self.head.digest):
+            self.stale = True
+            raise VaultError("Cloud index changed or was edited. Refresh before writing.")
+        if self.checkpoint is not None:
+            saved = self.checkpoint.load()
+            if saved is not None and saved != self.head:
+                self.stale = True
+                raise VaultError("Trusted checkpoint changed. Reopen or refresh the vault.")
+
     async def _commit(self, candidate):
         self._require_current()
         candidate = copy.deepcopy(candidate)
         candidate["generation"] = self.index["generation"] + 1
         check_index(candidate)
-        payload = json.dumps(candidate, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        encrypted = seal_index(self.key, self.salt, self.backend.channel_id, payload)
+        payload = json.dumps(candidate, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        encrypted = seal_index(self.key, self.salt, self.backend.channel_id, payload, self.format_version)
         try:
-            latest = await self.backend.latest_index()
-            actual = latest[0] if latest else None
-            if actual != self.head_id:
-                raise VaultError("The vault changed elsewhere. Refresh before writing.")
+            await self._verify_cloud_head()
             new_head = await self.backend.put_index(encrypted)
+            receipt = self._receipt(candidate, new_head, self.salt, encrypted)
+            self._remember(receipt)
         except BaseException:
-            # A transfer error can mean Telegram accepted a commit but reply was lost.
+            # A transfer or checkpoint error can mean Telegram accepted the commit.
             self.stale = True
             raise
-        self.index, self.head_id = candidate, new_head
+        self.index, self.head = candidate, receipt
 
     def _nodes(self):
         return self.index["nodes"]
@@ -284,18 +362,21 @@ class Vault:
         self._require_current()
         path = Path(path)
         self._available(parent, path.name)
-        if not path.is_file():
-            raise VaultError("Select an existing regular file.")
+        if path.is_symlink() or not path.is_file():
+            raise VaultError("Select an existing regular file, not a symbolic link.")
+        await self._verify_cloud_head()
         ident = uuid.uuid4().hex
         blocks = []
         digest = hashlib.sha256()
         done = 0
         with path.open("rb") as source:
             before = os.fstat(source.fileno())
+            if not stat.S_ISREG(before.st_mode):
+                raise VaultError("Only regular files can be uploaded.")
             progress(0, before.st_size, "Uploading encrypted blocks")
             while data := source.read(CHUNK_SIZE):
                 digest.update(data)
-                blob = seal(self.key, data, block_aad(self.backend.channel_id, ident, len(blocks)))
+                blob = seal(self.block_key, data, block_aad(self.backend.channel_id, ident, len(blocks), self.format_version))
                 blocks.append(await self.backend.put_block(blob))
                 done += len(data)
                 progress(done, before.st_size, "Uploading encrypted blocks")
@@ -325,8 +406,10 @@ class Vault:
                 progress(0, node["size"], "Downloading and verifying")
                 for number, message_id in enumerate(node["blocks"]):
                     blob = await self.backend.get_block(message_id)
-                    data = unseal(self.key, blob, block_aad(self.backend.channel_id, ident, number))
                     expected = min(CHUNK_SIZE, node["size"] - done)
+                    if not isinstance(blob, bytes) or len(blob) != expected + AEAD_OVERHEAD:
+                        raise VaultError("Unexpected encrypted block length.")
+                    data = unseal(self.block_key, blob, block_aad(self.backend.channel_id, ident, number, self.format_version))
                     if len(data) != expected:
                         raise VaultError("Unexpected block length.")
                     target.write(data)

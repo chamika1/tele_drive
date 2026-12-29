@@ -1,6 +1,5 @@
 """Experimental, optional Windows Explorer read-only mount via rclone + WinFsp."""
 import asyncio
-import getpass
 import os
 import re
 import secrets
@@ -9,32 +8,40 @@ import subprocess
 import threading
 
 from .backend import open_account
-from .config import load_config, InstanceLock
+from .config import load_config, InstanceLock, LocalCheckpoint
 from .crypto import VaultError
 from .vault import Vault
 from .webdav import DAVServer
+from .setup import secure_prompt
 
 
 async def mount():
     rclone = shutil.which("rclone.exe")
     if not rclone:
         raise VaultError("Install rclone from https://rclone.org/downloads/ and add rclone.exe to PATH.")
+    from pathlib import Path
+    executable = Path(rclone).resolve(strict=True)
+    if executable.is_relative_to(Path.cwd().resolve()):
+        raise VaultError("Use an official rclone installation outside the current project directory.")
+    rclone = str(executable)
     drive = (input("Free Windows drive letter [T:]: ").strip().upper() or "T:").rstrip(":") + ":"
     if not re.fullmatch("[D-Z]:", drive) or os.path.exists(drive + "\\"):
         raise VaultError("Choose an unused drive letter from D: to Z:.")
     config = load_config()
-    secret = getpass.getpass("Vault passphrase: ")
+    secret = secure_prompt("Vault passphrase: ")
     client, backend = await open_account(config)
     process = server = thread = None
     try:
-        vault = await Vault.open(backend, secret)
+        vault = await Vault.open(backend, secret, LocalCheckpoint(config["user_id"], config["channel_id"]))
         del secret
         token = secrets.token_urlsafe(32)
         server = DAVServer(vault, asyncio.get_running_loop(), token)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         # Only the child receives the temporary local token; nothing written to config.
-        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("RCLONE_")}
+        env = {k: v for k, v in os.environ.items()
+               if not k.upper().startswith("RCLONE_")
+               and k.upper() not in {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}}
         env.update(RCLONE_WEBDAV_URL=f"http://127.0.0.1:{server.server_port}/",
                    RCLONE_WEBDAV_VENDOR="other", RCLONE_WEBDAV_BEARER_TOKEN=token,
                    NO_PROXY="127.0.0.1")

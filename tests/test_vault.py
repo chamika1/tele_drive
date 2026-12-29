@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from teledrive.crypto import VaultError, index_salt, derive_key, open_index, seal_index
+from teledrive.crypto import VaultError, index_salt, index_version, derive_key, open_index, seal_index
 from teledrive.vault import ROOT, Vault, validate_name, check_index
 
 PASSPHRASE = "test-only passphrase for unittest"
@@ -189,7 +189,8 @@ class VaultTests(unittest.IsolatedAsyncioTestCase):
     async def test_manifest_bound_to_channel(self):
         _, data = await self.backend.latest_index()
         salt = index_salt(data)
-        key = derive_key(PASSPHRASE, salt)
+        key = derive_key(PASSPHRASE, salt, index_version(data))
+        self.assertTrue(open_index(key, salt, self.backend.channel_id, data))
         with self.assertRaises(VaultError):
             open_index(key, salt, 99999, data)
 

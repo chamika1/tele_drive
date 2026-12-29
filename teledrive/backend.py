@@ -17,12 +17,18 @@ class TelegramBackend:
     async def connect(cls, client, channel_id, access_hash):
         from telethon.tl.types import InputPeerChannel
         peer = InputPeerChannel(channel_id, access_hash)
-        entity = await client.get_entity(peer)
-        if (not getattr(entity, "broadcast", False) or not getattr(entity, "creator", False)
+        backend = cls(client, peer)
+        await backend.ensure_private()
+        return backend
+
+    async def ensure_private(self):
+        # Revalidate identity, privacy and ownership, not just cached login state.
+        entity = await self.client.get_entity(self.entity)
+        if (getattr(entity, "id", None) != self.channel_id
+                or not getattr(entity, "broadcast", False) or not getattr(entity, "creator", False)
                 or getattr(entity, "username", None)
                 or any(getattr(u, "active", False) for u in (getattr(entity, "usernames", None) or []))):
-            raise VaultError("Only a private broadcast channel you own is supported.")
-        return cls(client, peer)
+            raise VaultError("Vault access stopped: channel must remain private and owned by you.")
 
     async def _get_document(self, message, tag, limit):
         if (message is None or message.message != tag or message.document is None
@@ -34,6 +40,7 @@ class TelegramBackend:
         return data
 
     async def latest_index(self):
+        await self.ensure_private()
         # Scan descending history rather than relying on Telegram search indexing.
         # Usually the first matching message is the latest successful transaction.
         async for message in self.client.iter_messages(self.entity):
@@ -42,11 +49,12 @@ class TelegramBackend:
         return None
 
     async def _put(self, data, tag, name):
+        await self.ensure_private()
         stream = io.BytesIO(data)
         stream.name = name
         message = await self.client.send_file(self.entity, stream, caption=tag,
                                               force_document=True)
-        if not getattr(message, "id", None):
+        if type(getattr(message, "id", None)) is not int or message.id <= 0:
             raise VaultError("Telegram did not confirm the upload.")
         return message.id
 
